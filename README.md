@@ -186,15 +186,15 @@ cd /workspace/event_llm
   --data-root /workspace/eventgpt_snapshot_20261129T210740Z \
   --annotations /workspace/eventgpt_snapshot_20261129T210740Z/EventGPT_Instruction_Subset.json \
   --test-jsonl /workspace/eventgpt_snapshot_20261129T210740Z/test.jsonl \
-  --train-limit 20000 --validation-limit 1000 --seed 42 \
-  --micro-batch-size 2 --log-every 5 \
-  --output-dir runs/f3_nemotron_batched
+  --train-limit 20000 --validation-limit 1000 --seed 42 --epochs 3 \
+  --micro-batch-size 4 --log-every 5 \
+  --output-dir runs/f3_nemotron_batched_3epochs
 ```
 
 In another terminal, monitor progress with:
 
 ```bash
-tail -f /workspace/event_llm/runs/f3_nemotron_batched/progress.jsonl
+tail -f /workspace/event_llm/runs/f3_nemotron_batched_3epochs/progress.jsonl
 ```
 
 `--gradient-accumulation-steps` remains the global number of examples per
@@ -269,24 +269,32 @@ voxel CNN. It writes
 `predictions.jsonl` and `metrics.json`, with latency summarized overall and by
 category.
 
-To add the proposal's 1-to-5 LLM scoring, configure an OpenAI-compatible
-endpoint and select its exact model ID through environment variables. Gemini
-models can be used through Google's OpenAI-compatible endpoint. Scoring sends
-questions, reference answers, and predictions to that provider; use it only
-when you are authorized to share that data:
+To add the proposal's 1-to-5 LLM scoring with Gemini, set the API key without
+putting it in your shell history:
 
 ```bash
-export OPENAI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
-export GEMINI_API_KEY=...
-export EVENT_LLM_SCORER_MODEL=<available-model-id>
-event-llm evaluate --data-root "$DATA_ROOT" --score
+read -rs -p "Gemini API key: " GEMINI_API_KEY; echo
+export GEMINI_API_KEY
+.venv/bin/event-llm evaluate \
+  --data-root /workspace/eventgpt_snapshot_20261129T210740Z \
+  --test-jsonl /workspace/eventgpt_snapshot_20261129T210740Z/test.jsonl \
+  --checkpoint runs/f3_nemotron_batch16_3epochs \
+  --output-dir runs/f3_nemotron_batch16_3epochs/evaluation --score
 ```
 
-Alternatively, `OPENAI_API_KEY` and `EVENT_LLM_SCORER_MODEL` use the default
-OpenAI endpoint. The API key is read from the environment, never saved in
-files, and should not be passed on the command line. The selected evaluator
-model and endpoint are not hard-coded because the proposal does not specify a
-Gemini model version.
+The default Gemini endpoint is `https://generativelanguage.googleapis.com/v1beta/openai`
+and the requested model ID is `gemini-4-carbon`. Its availability has not been
+verified; if your Gemini API account uses another model ID, set
+`EVENT_LLM_SCORER_MODEL` or pass `--scorer-model`. `OPENAI_BASE_URL` or
+`--scorer-base-url` overrides the endpoint. On the Gemini endpoint,
+`GEMINI_API_KEY` takes precedence over `OPENAI_API_KEY`; for other endpoints,
+`OPENAI_API_KEY` takes precedence. If only `OPENAI_API_KEY` is set and no
+endpoint is specified, the default remains OpenAI's endpoint and an explicit
+scorer model is required.
+
+Scoring sends questions, reference answers, and predictions to the provider;
+use it only when you are authorized to share that data. API keys are read from
+the environment and should never be committed or shared in chat.
 
 ## Main commands
 

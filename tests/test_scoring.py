@@ -1,0 +1,61 @@
+import json
+
+import httpx
+import pytest
+
+from event_llm.scoring import OpenAICompatibleScorer
+
+
+@pytest.fixture(autouse=True)
+def clear_scorer_environment(monkeypatch):
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "OPENAI_BASE_URL", "EVENT_LLM_SCORER_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_gemini_defaults_and_key_precedence(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
+    scorer = OpenAICompatibleScorer()
+    scorer.client.close()
+
+    def handle(request):
+        assert str(request.url) == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        assert request.headers["Authorization"] == "Bearer gemini-test-key"
+        assert json.loads(request.content)["model"] == "gemini-4-carbon"
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": '{"score": 4, "reason": "mostly correct"}'}}],
+        })
+
+    scorer.client = httpx.Client(transport=httpx.MockTransport(handle))
+    try:
+        assert scorer.score("question", "reference", "prediction") == {
+            "score": 4, "reason": "mostly correct",
+        }
+    finally:
+        scorer.close()
+
+
+def test_other_endpoint_uses_its_key_and_explicit_model(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    with pytest.raises(ValueError, match="EVENT_LLM_SCORER_MODEL"):
+        OpenAICompatibleScorer()
+    monkeypatch.setenv("EVENT_LLM_SCORER_MODEL", "environment-model")
+    scorer = OpenAICompatibleScorer(model="explicit-model")
+    try:
+        assert scorer.base_url == "https://api.openai.com/v1"
+        assert scorer.model == "explicit-model"
+        assert scorer.api_key == "openai-test-key"
+    finally:
+        scorer.close()
+
+
+def test_openai_key_alone_keeps_existing_openai_endpoint(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
+    monkeypatch.setenv("EVENT_LLM_SCORER_MODEL", "openai-model")
+    scorer = OpenAICompatibleScorer()
+    try:
+        assert scorer.base_url == "https://api.openai.com/v1"
+    finally:
+        scorer.close()

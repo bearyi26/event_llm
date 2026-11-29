@@ -7,6 +7,10 @@ from typing import Any
 import httpx
 
 
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_SCORER_MODEL = "gemini-4-carbon"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+
 SCORING_INSTRUCTIONS = """Score the generated answer from 1 to 5 for factual correctness and relevance.
 Use the reference answer as a guide, but do not require identical wording.
 1 means incorrect or irrelevant; 3 means partly correct or incomplete; 5 means correct
@@ -21,14 +25,17 @@ class OpenAICompatibleScorer:
         api_key: str | None = None,
         timeout_seconds: float = 60,
     ) -> None:
-        self.model = model or os.getenv("EVENT_LLM_SCORER_MODEL")
-        self.api_key = api_key or os.getenv("OPENAI_API_KEY") or os.getenv("GEMINI_API_KEY")
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL")
         if not self.base_url:
-            if os.getenv("GEMINI_API_KEY"):
-                self.base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
-            else:
-                self.base_url = "https://api.openai.com/v1"
+            self.base_url = GEMINI_BASE_URL if os.getenv("GEMINI_API_KEY") else OPENAI_BASE_URL
+        is_gemini = self.base_url.rstrip("/") == GEMINI_BASE_URL
+        self.model = model or os.getenv("EVENT_LLM_SCORER_MODEL")
+        if not self.model and is_gemini:
+            self.model = GEMINI_SCORER_MODEL
+        if is_gemini:
+            self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")
+        else:
+            self.api_key = api_key or os.getenv("OPENAI_API_KEY") or os.getenv("GEMINI_API_KEY")
         if not self.model:
             raise ValueError(
                 "Set EVENT_LLM_SCORER_MODEL or pass --scorer-model "
