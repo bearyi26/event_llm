@@ -103,7 +103,7 @@ def test_score_only_uses_google_api_key_from_environment(tmp_path: Path, monkeyp
         assert request.headers["Authorization"] == "Bearer google-test-key"
         assert json.loads(request.content)["model"] == "gemini-4-carbon"
         return httpx.Response(200, json={
-            "choices": [{"message": {"content": '{"score": 5, "reason": "correct"}'}}],
+            "choices": [{"message": {"content": '```json\n{"score": 5, "reason": "correct"}\n```'}}],
         })
 
     client = httpx.Client(transport=httpx.MockTransport(handle))

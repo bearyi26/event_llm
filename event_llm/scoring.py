@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any
 
 import httpx
@@ -88,6 +89,14 @@ class OpenAICompatibleScorer:
         payload = response.json()
         try:
             content = payload["choices"][0]["message"]["content"]
+            if isinstance(content, str):
+                fenced = re.fullmatch(
+                    r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```",
+                    content.strip(),
+                    flags=re.DOTALL | re.IGNORECASE,
+                )
+                if fenced:
+                    content = fenced.group(1)
             result = json.loads(content)
             score = result["score"]
             reason = result["reason"]

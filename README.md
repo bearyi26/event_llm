@@ -297,9 +297,10 @@ Scoring sends questions, reference answers, and predictions to the provider;
 use it only when you are authorized to share that data. API keys are read from
 the environment and should never be committed or shared in chat.
 Each score and the running mean are printed as soon as the provider responds.
-They are also flushed to `scores.jsonl` in the evaluation output directory,
+Scores are also flushed to `scores.jsonl` in the evaluation output directory,
 along with each reason. If scoring fails, completed scores remain in that file,
 but a new evaluation starts scoring again and replaces the file.
+The scorer accepts JSON responses with or without a Markdown code fence.
 
 ### Score saved predictions on another computer
 

@@ -35,6 +35,45 @@ def test_gemini_defaults_and_key_precedence(monkeypatch):
         scorer.close()
 
 
+@pytest.mark.parametrize("content", [
+    '```json\n{\n  "score": 1,\n  "reason": "incorrect"\n}\n```',
+    '  ```JSON\r\n{"score": 1, "reason": "incorrect"}\r\n```  ',
+    '```\n{"score": 1, "reason": "incorrect"}\n```',
+])
+def test_score_accepts_fenced_json(content):
+    scorer = OpenAICompatibleScorer(base_url="https://example.com/v1", model="test", api_key="test")
+    scorer.client.close()
+    scorer.client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={
+            "choices": [{"message": {"content": content}}],
+        })
+    ))
+    try:
+        assert scorer.score("q", "r", "p") == {"score": 1, "reason": "incorrect"}
+    finally:
+        scorer.close()
+
+
+@pytest.mark.parametrize("content", [
+    '```json\n{"score": 1, "reason": "incorrect"}',
+    '```json\n{"score": 1, "reason": "incorrect"}\n```\nextra text',
+    '```json\n{"score": 6, "reason": "incorrect"}\n```',
+])
+def test_score_rejects_malformed_or_invalid_fenced_json(content):
+    scorer = OpenAICompatibleScorer(base_url="https://example.com/v1", model="test", api_key="test")
+    scorer.client.close()
+    scorer.client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={
+            "choices": [{"message": {"content": content}}],
+        })
+    ))
+    try:
+        with pytest.raises(ValueError):
+            scorer.score("q", "r", "p")
+    finally:
+        scorer.close()
+
+
 def test_google_key_selects_gemini_and_takes_precedence(monkeypatch):
     monkeypatch.setenv("GOOGLE_API_KEY", "google-test-key")
     scorer = OpenAICompatibleScorer()
