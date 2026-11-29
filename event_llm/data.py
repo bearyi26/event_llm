@@ -190,6 +190,8 @@ def read_reviewed_examples(review_file: Path, expected_count: int = 100) -> list
     ids = [example.id for example in examples]
     if len(set(ids)) != len(ids):
         raise ValueError("Reviewed test examples must have unique ids")
+    if expected_count == 100 and {example.category for example in examples} != set(CATEGORIES):
+        raise ValueError("The 100-example test set must include all three categories")
     return examples
 
 
@@ -286,6 +288,8 @@ def import_reviewed_csv(
         raise ValueError(
             f"Expected exactly {expected_count} accepted examples; found {len(reviewed)}"
         )
+    if expected_count == 100 and {row["category"] for row in reviewed} != set(CATEGORIES):
+        raise ValueError("The 100-example test set must include all three categories")
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
     with output_file.open("w", encoding="utf-8") as handle:
@@ -344,7 +348,6 @@ def select_train_validation_examples(
     train_pool = [example for example in candidates if example.event_data not in validation_events]
     validation_pool = [example for example in candidates if example.event_data in validation_events]
 
-    rng = random.Random(seed)
     if len(train_pool) < train_count:
         raise ValueError(
             f"Requested {train_count} training examples, but only {len(train_pool)} "
@@ -355,9 +358,7 @@ def select_train_validation_examples(
             f"Requested {validation_count} validation examples, but only "
             f"{len(validation_pool)} are available from the held-out event files"
         )
-    return (
-        rng.sample(train_pool, train_count),
-        rng.sample(validation_pool, validation_count),
-        missing_count,
-    )
+    random.Random(seed).shuffle(train_pool)
+    random.Random(seed + 1).shuffle(validation_pool)
+    return train_pool[:train_count], validation_pool[:validation_count], missing_count
 

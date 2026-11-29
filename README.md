@@ -1,14 +1,15 @@
 # Predictive Event Features for Event-Language Understanding
 
-This repository implements the primary experiment from the proposal: a frozen
-Fast Feature Field (F3) event encoder and a frozen Nemotron-Labs-Diffusion 3B
-language model connected by a trainable event adapter. Training uses
-autoregressive next-token cross-entropy. The EventGPT/CLIP and voxel-CNN
-baselines, and diffusion-mode adaptation, are intentionally deferred.
+This repository implements frozen F3 and Nemotron-Labs-Diffusion 3B with a
+trainable event adapter, autoregressive and masked-token diffusion adaptation,
+and CLIP-style and voxel-CNN comparisons. The CLIP baseline uses EventGPT's
+event-image and spatiotemporal pooling conventions, but defaults to the
+original image-pretrained CLIP weights rather than EventGPT's fine-tuned
+checkpoint; it is therefore not an exact reproduction of EventGPT.
 
 ## Requirements
 
-- Python 3.11
+- Python 3.11 or newer
 - NVIDIA GPU with BF16 support recommended; the 3B model fits on one 24 GB GPU
   for the default adapter training settings.
 - EventGPT dataset access accepted on Hugging Face, with the dataset downloaded
@@ -16,17 +17,22 @@ baselines, and diffusion-mode adaptation, are intentionally deferred.
 - Hugging Face access to `nvidia/Nemotron-Labs-Diffusion-3B` and acceptance of
   its model license.
 
-Activate the `event_llm` Conda environment. For the reported RTX 4090 driver,
-install a CUDA-enabled PyTorch wheel, then install this project:
+Create and activate a Python environment, then install a CUDA-enabled PyTorch
+wheel and this project. For the RTX 5090s on this machine, for example:
 
 ```bash
-python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install -e ".[dev]"
+python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
 ```
 
 The F3 checkpoint is downloaded by PyTorch Hub on the first run. Nemotron
 weights and tokenizer are downloaded from Hugging Face on first training or
-evaluation. No credentials are stored by this project.
+evaluation. Transformers is pinned to the version used for the GPU smoke test;
+Nemotron's remote model code uses version-specific APIs. No credentials are
+stored by this project.
 
 ## Data
 
@@ -37,6 +43,14 @@ datasets/
   EventGPT_Instruction_Subset.json
   event_npy/
     <sequence-or-class>/<event-file>.npy
+```
+
+On this machine the download is in `/workspace/datasets`, not the repository's
+default `datasets/` directory. The commands below use that location; adjust it
+if needed:
+
+```bash
+export DATA_ROOT=/workspace/datasets
 ```
 
 Each annotation row has `id`, `event_data`, and a two-turn `conversations`
@@ -50,8 +64,8 @@ dataset source.
 Check download completeness:
 
 ```bash
-event-llm validate-data --data-root datasets
-event-llm validate-data --data-root datasets --require-complete
+event-llm validate-data --data-root "$DATA_ROOT" --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json"
+event-llm validate-data --data-root "$DATA_ROOT" --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" --require-complete
 ```
 
 The first command reports the number of available and missing event files,
@@ -61,11 +75,13 @@ the requested sample counts cannot be made from available files.
 ## Manually checked test set
 
 The annotation release does not provide the proposal's 100 manually checked
-questions or their evaluation categories. Generate a CSV of 100 distinct
+questions or their evaluation categories. Generate a CSV of distinct
 event streams, then manually review it:
 
 ```bash
-event-llm prepare-review --data-root datasets --count 100 --output data/test_review.csv
+event-llm prepare-review --data-root "$DATA_ROOT" \
+  --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" \
+  --count 150 --output data/test_review.csv
 ```
 
 For each retained row, set `keep` to `yes` and set `category` to exactly one of:
@@ -74,26 +90,29 @@ For each retained row, set `keep` to `yes` and set `category` to exactly one of:
 - `action_interpretation`
 - `scene_relationships`
 
-Set `keep` to `no` for a question that should not be in the test set. Ensure
-exactly 100 rows remain accepted, then import:
+Set `keep` to `no` for a question that should not be in the test set. The extra
+candidates allow rejections; ensure exactly 100 rows are accepted, then import:
 
 ```bash
 event-llm import-review \
-  --data-root datasets \
+  --data-root "$DATA_ROOT" \
+  --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" \
   --input data/test_review.csv \
   --output data/test.jsonl
 ```
 
 The importer rejects missing/invalid categories, missing event files,
-duplicate IDs, and a final accepted count other than 100. Keep this test file
-fixed for all model comparisons.
+duplicate IDs, a final accepted count other than 100, or a test set that does
+not cover all three categories. Keep this test file fixed for all comparisons.
+New checkpoints record its SHA-256 hash and evaluation rejects a different
+test file, preventing accidental evaluation on training examples.
 
 ## Train the F3 adapter
 
 ```bash
 event-llm train \
-  --data-root datasets \
-  --annotations datasets/EventGPT_Instruction_Subset.json \
+  --data-root "$DATA_ROOT" \
+  --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" \
   --test-jsonl data/test.jsonl \
   --train-limit 20000 \
   --output-dir runs/f3_nemotron
@@ -102,6 +121,9 @@ event-llm train \
 The default split is by event file: test event streams are excluded from both
 training and validation, and validation event files are disjoint from training
 event files. Only the adapter is optimized; F3 and Nemotron remain frozen.
+With a fixed seed and dataset availability, training-size subsets are nested
+and validation examples stay fixed across training limits. Wait for the dataset
+download to finish before making final comparisons.
 F3 features are cached under `cache/f3` for reuse across epochs and
 training-size experiments. To bypass that cache, pass `--no-feature-cache`.
 Use smaller `--train-limit` and `--validation-limit` values for a smoke run
@@ -112,32 +134,80 @@ a small temporal Transformer, then projects the result into Nemotron's token
 embedding space. Its checkpoint and experiment settings are saved in the
 output directory.
 
+For one data-parallel training run on both GPUs, use:
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m event_llm.cli train \
+  --distributed --data-root "$DATA_ROOT" \
+  --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" \
+  --test-jsonl data/test.jsonl --train-limit 20000 \
+  --output-dir runs/f3_nemotron
+```
+
+`--gradient-accumulation-steps` remains the global number of examples per
+optimizer update, split across ranks; the final incomplete group is retained.
+Alternatively, run independent training sizes on `--device cuda:0` and
+`--device cuda:1` with separate output directories. Avoid overlapping GPU jobs
+during latency measurements. GPU utilization depends on event loading, caching,
+and generation; 100% utilization is not guaranteed. The default BF16 language
+model and answer-only vocabulary projection reduce GPU memory and computation.
+Training-size comparisons still need multiple completed runs and evaluations.
+Epoch times include validation but exclude model initialization and the first
+feature extraction used to determine the adapter dimensions.
+
+## Baselines and diffusion
+
+Use the same data, split seed, training budget, reviewed test set, and evaluation
+settings for each comparison. Select the backend with `--backend clip` or
+`--backend voxel` on either training command above, and give each run its own
+`--output-dir`. Evaluate each checkpoint using the evaluation command below.
+
+The CLIP baseline splits each event stream into five equal-event-count frames,
+renders polarity in red/blue, uses frozen
+`openai/clip-vit-large-patch14-336`, and trains a projector plus EventGPT-style
+temporal/spatial mean aggregation. The first run downloads CLIP weights.
+`--clip-model` can point to a compatible Hugging Face CLIP vision model and
+processor exported from an EventGPT checkpoint; the image-pretrained default
+is **not** EventGPT's event-fine-tuned encoder. The voxel baseline forms
+five time bins per 20 ms window with separate polarity channels, then jointly
+trains a small CNN and adapter. The frozen language model is shared.
+
+For the secondary experiment, train a separate F3 adapter with
+`--mode diffusion --output-dir runs/f3_nemotron_diffusion` and the same budget
+as the autoregressive run. Evaluation detects the mode from the checkpoint;
+`--diffusion-block-size` and `--diffusion-steps` control iterative masked-token
+decoding. This implementation recomputes the full bidirectional context each
+step; speed and quality must be measured, not assumed.
+
 ## Evaluate
 
 Generate outputs and report event-processing and answer-generation latency:
 
 ```bash
 event-llm evaluate \
-  --data-root datasets \
+  --data-root "$DATA_ROOT" \
   --test-jsonl data/test.jsonl \
   --checkpoint runs/f3_nemotron \
   --output-dir runs/f3_nemotron/evaluation
 ```
 
 Evaluation bypasses the feature cache by default so event-processing latency
-includes loading and extracting F3 features for each example. It writes
+includes loading and extracting event features for each example, including the
+voxel CNN. It writes
 `predictions.jsonl` and `metrics.json`, with latency summarized overall and by
 category.
 
 To add the proposal's 1-to-5 LLM scoring, configure an OpenAI-compatible
 endpoint and select its exact model ID through environment variables. Gemini
-models can be used through Google's OpenAI-compatible endpoint:
+models can be used through Google's OpenAI-compatible endpoint. Scoring sends
+questions, reference answers, and predictions to that provider; use it only
+when you are authorized to share that data:
 
 ```bash
 export OPENAI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
 export GEMINI_API_KEY=...
 export EVENT_LLM_SCORER_MODEL=<available-model-id>
-event-llm evaluate --score
+event-llm evaluate --data-root "$DATA_ROOT" --score
 ```
 
 Alternatively, `OPENAI_API_KEY` and `EVENT_LLM_SCORER_MODEL` use the default

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import statistics
 import time
@@ -9,11 +10,10 @@ from typing import Any
 import torch
 
 from event_llm.data import CATEGORIES, read_reviewed_examples, resolve_event_path
+from event_llm.baselines import VoxelAdapter, build_adapter, build_extractor
 from event_llm.models import (
     DEFAULT_F3_MODEL,
     DEFAULT_LM_MODEL,
-    EventAdapter,
-    F3FeatureExtractor,
     FeatureCache,
     NemotronLanguageModel,
 )
@@ -36,6 +36,13 @@ def run_evaluation(args: Any) -> None:
             f"Expected both config.json and adapter.pt under {checkpoint_dir}"
         )
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if "test_sha256" in config:
+        actual_test_hash = hashlib.sha256(test_file.read_bytes()).hexdigest()
+        if actual_test_hash != config["test_sha256"]:
+            raise ValueError("The test file differs from the fixed test set used for training")
+    mode = config.get("mode", "autoregressive")
+    if mode not in {"autoregressive", "diffusion"}:
+        raise ValueError(f"Unknown checkpoint mode: {mode!r}")
     examples = read_reviewed_examples(test_file, expected_count=args.test_count)
     data_root = Path(args.data_root)
     for example in examples:
@@ -46,13 +53,8 @@ def run_evaluation(args: Any) -> None:
     device = torch.device(
         args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
     )
-    extractor = F3FeatureExtractor(
-        device=device,
-        model_name=config.get("f3_model", DEFAULT_F3_MODEL),
-        window_ms=config["window_ms"],
-        max_windows=config["max_windows"],
-        pool_size=config["pool_size"],
-    )
+    config.setdefault("f3_model", DEFAULT_F3_MODEL)
+    extractor = build_extractor(config, device)
     feature_cache = FeatureCache(
         extractor,
         data_root,
@@ -77,7 +79,7 @@ def run_evaluation(args: Any) -> None:
     }
     if adapter_config["lm_hidden_size"] != language_model.hidden_size:
         raise ValueError("Checkpoint adapter dimension does not match the language model")
-    adapter = EventAdapter(**adapter_config).to(device)
+    adapter = build_adapter(config).to(device)
     state_dict = torch.load(adapter_path, map_location=device, weights_only=True)
     adapter.load_state_dict(state_dict, strict=True)
     adapter.eval()
@@ -88,18 +90,32 @@ def run_evaluation(args: Any) -> None:
     predictions: list[dict[str, Any]] = []
     with predictions_path.open("w", encoding="utf-8") as predictions_file:
         for index, example in enumerate(examples, 1):
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
             event_started = time.perf_counter()
             features, window_mask = feature_cache.get(example)
+            if isinstance(adapter, VoxelAdapter):
+                with torch.inference_mode():
+                    features = adapter.encode(features.unsqueeze(0).to(device))[0]
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
             event_seconds = time.perf_counter() - event_started
 
             generation_started = time.perf_counter()
-            answer, generated_tokens, nfe = language_model.generate(
-                adapter,
-                features,
-                window_mask,
-                example.question,
-                max_new_tokens=args.max_new_tokens,
-            )
+            if mode == "diffusion":
+                answer, generated_tokens, nfe = language_model.generate_diffusion(
+                    adapter, features, window_mask, example.question,
+                    max_new_tokens=args.max_new_tokens,
+                    block_size=args.diffusion_block_size,
+                    steps=args.diffusion_steps,
+                )
+            else:
+                answer, generated_tokens, nfe = language_model.generate(
+                    adapter, features, window_mask, example.question,
+                    max_new_tokens=args.max_new_tokens,
+                )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
             generation_seconds = time.perf_counter() - generation_started
             row = {
                 "id": example.id,
@@ -125,11 +141,16 @@ def run_evaluation(args: Any) -> None:
     if args.use_feature_cache:
         print(
             "Warning: event-processing latency includes feature-cache lookup and is not "
-            "a raw F3 extraction measurement."
+            "a raw event-processing measurement."
         )
 
     metrics: dict[str, Any] = {
         "examples": len(predictions),
+        "backend": config.get("backend", "f3"),
+        "mode": mode,
+        "max_new_tokens": args.max_new_tokens,
+        "diffusion_block_size": args.diffusion_block_size if mode == "diffusion" else None,
+        "diffusion_steps": args.diffusion_steps if mode == "diffusion" else None,
         "mean_event_processing_seconds": _mean(
             [row["event_processing_seconds"] for row in predictions]
         ),

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Protocol
 
 import numpy as np
 import torch
@@ -14,6 +17,15 @@ from event_llm.data import Example, load_event_stream, make_event_windows, resol
 
 DEFAULT_F3_MODEL = "1280x720x20_patchff_ds1_small"
 DEFAULT_LM_MODEL = "nvidia/Nemotron-Labs-Diffusion-3B"
+
+
+class FeatureExtractor(Protocol):
+    model_name: str
+    window_ms: int
+    max_windows: int
+    pool_size: int
+
+    def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
 class F3FeatureExtractor:
@@ -30,15 +42,23 @@ class F3FeatureExtractor:
         self.window_ms = window_ms
         self.max_windows = max_windows
         self.pool_size = pool_size
-        self.model = torch.hub.load(
-            "grasp-lyrl/fast-feature-fields",
-            "f3",
-            name=model_name,
-            pretrained=True,
-            compile=False,
-            return_feat=True,
-            return_logits=False,
-        ).to(device)
+        # F3 creates unregistered tensors on the current CUDA device at initialization.
+        with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+            model = torch.hub.load(
+                "grasp-lyrl/fast-feature-fields",
+                "f3",
+                name=model_name,
+                pretrained=True,
+                compile=True,
+                return_feat=True,
+                return_logits=False,
+                single_batch_mode=True,
+            )
+        # The published checkpoint has torch.compile's _orig_mod prefix.
+        self.model = model._orig_mod.to(device)
+        self.model.multi_hash_encoder.resolutions = (
+            self.model.multi_hash_encoder.resolutions.to(device)
+        )
         self.model.eval()
         for parameter in self.model.parameters():
             parameter.requires_grad_(False)
@@ -104,7 +124,7 @@ class F3FeatureExtractor:
 class FeatureCache:
     def __init__(
         self,
-        extractor: F3FeatureExtractor,
+        extractor: FeatureExtractor,
         data_root: Path,
         cache_dir: Path,
         enabled: bool = True,
@@ -118,6 +138,7 @@ class FeatureCache:
         stat = event_file.stat()
         cache_identity = "|".join(
             (
+                "single-window-clamped-v1",
                 example.event_data,
                 self.extractor.model_name,
                 str(self.extractor.window_ms),
@@ -263,10 +284,13 @@ class NemotronLanguageModel:
         return int(self.model.config.hidden_size)
 
     def _use_causal_attention(self) -> None:
+        self._set_diffusion_attention(False)
+
+    def _set_diffusion_attention(self, enabled: bool) -> None:
         for layer in self.model.encoder.layers:
             attention = getattr(layer, "self_attn", None)
             if attention is not None and hasattr(attention, "diffusion_lm"):
-                attention.diffusion_lm = False
+                attention.diffusion_lm = enabled
 
     def _prompt_ids(self, question: str) -> torch.Tensor:
         ids = self.tokenizer.apply_chat_template(
@@ -275,7 +299,7 @@ class NemotronLanguageModel:
             add_generation_prompt=True,
             return_tensors="pt",
         )
-        if isinstance(ids, dict):
+        if isinstance(ids, Mapping):
             ids = ids["input_ids"]
         if ids.ndim == 1:
             ids = ids.unsqueeze(0)
@@ -305,7 +329,7 @@ class NemotronLanguageModel:
 
     def _embeddings(
         self,
-        adapter: EventAdapter,
+        adapter: nn.Module,
         features: torch.Tensor,
         window_mask: torch.Tensor,
         question: str,
@@ -343,7 +367,7 @@ class NemotronLanguageModel:
 
     def loss(
         self,
-        adapter: EventAdapter,
+        adapter: nn.Module,
         features: torch.Tensor,
         window_mask: torch.Tensor,
         question: str,
@@ -362,22 +386,112 @@ class NemotronLanguageModel:
             inputs_embeds=embeddings,
             attention_mask=attention_mask,
             use_cache=False,
+            use_causal_mask=True,
         )
-        logits = self.model.diffusion_head(outputs.last_hidden_state)
-        shift_logits = logits[:, :-1, :].float().contiguous()
         shift_labels = labels[:, 1:].contiguous()
-        if not (shift_labels != -100).any():
+        answer_positions = shift_labels != -100
+        if not answer_positions.any():
             raise RuntimeError("No answer tokens are available for the language-model loss")
+        answer_hidden_states = outputs.last_hidden_state[:, :-1, :][answer_positions]
+        logits = self.model.diffusion_head(answer_hidden_states).float()
         return F.cross_entropy(
-            shift_logits.view(-1, shift_logits.shape[-1]),
-            shift_labels.view(-1),
-            ignore_index=-100,
+            logits,
+            shift_labels[answer_positions],
         )
+
+    def diffusion_loss(
+        self,
+        adapter: nn.Module,
+        features: torch.Tensor,
+        window_mask: torch.Tensor,
+        question: str,
+        answer: str,
+    ) -> torch.Tensor:
+        embeddings, attention_mask, labels = self._embeddings(
+            adapter, features, window_mask, question, answer
+        )
+        if labels is None:
+            raise RuntimeError("Reference-answer labels were not constructed")
+        answer_ids = labels[labels != -100].unsqueeze(0)
+        mask_id = self.model.config.mask_token_id
+        if mask_id is None:
+            raise RuntimeError("Nemotron does not define a diffusion mask token")
+        mask_probability = torch.rand((), device=self.device)
+        masked = torch.rand(answer_ids.shape, device=self.device) < mask_probability
+        if not masked.any():
+            masked[0, torch.randint(answer_ids.shape[1], (), device=self.device)] = True
+        noisy_ids = answer_ids.masked_fill(masked, mask_id)
+        answer_length = answer_ids.shape[1]
+        prefix = embeddings[:, :-answer_length, :]
+        prefix_mask = attention_mask[:, :-answer_length].bool()
+        # Nemotron's bidirectional attention ignores padding masks.
+        prefix = prefix[prefix_mask].unsqueeze(0)
+        inputs = torch.cat((prefix, self.model.get_input_embeddings()(noisy_ids)), dim=1)
+        self._set_diffusion_attention(True)
+        outputs = self.model.encoder(inputs_embeds=inputs, use_cache=False)
+        answer_hidden = outputs.last_hidden_state[:, -answer_length:, :]
+        logits = self.model.diffusion_head(answer_hidden[masked]).float()
+        return F.cross_entropy(logits, answer_ids[masked])
+
+    @torch.inference_mode()
+    def generate_diffusion(
+        self,
+        adapter: nn.Module,
+        features: torch.Tensor,
+        window_mask: torch.Tensor,
+        question: str,
+        max_new_tokens: int = 128,
+        block_size: int = 16,
+        steps: int = 4,
+    ) -> tuple[str, int, int]:
+        if max_new_tokens <= 0 or block_size <= 0 or steps <= 0:
+            raise ValueError("max_new_tokens, block_size, and steps must be positive")
+        mask_id = self.model.config.mask_token_id
+        if mask_id is None:
+            raise RuntimeError("Nemotron does not define a diffusion mask token")
+        embeddings, attention_mask, _ = self._embeddings(
+            adapter, features, window_mask, question
+        )
+        prefix = embeddings[attention_mask.bool()].unsqueeze(0)
+        embedding_layer = self.model.get_input_embeddings()
+        self._set_diffusion_attention(True)
+        generated = torch.empty((1, 0), dtype=torch.long, device=self.device)
+        eos_id = self.tokenizer.eos_token_id
+        if eos_id is None:
+            eos_id = self.model.config.eos_token_id
+        nfe = 0
+        while generated.shape[1] < max_new_tokens:
+            length = min(block_size, max_new_tokens - generated.shape[1])
+            block = torch.full((1, length), mask_id, dtype=torch.long, device=self.device)
+            for step in range(min(steps, length)):
+                context = torch.cat((generated, block), dim=1)
+                inputs = torch.cat((prefix, embedding_layer(context)), dim=1)
+                outputs = self.model.encoder(inputs_embeds=inputs, use_cache=False)
+                unresolved = block == mask_id
+                hidden = outputs.last_hidden_state[:, -length:, :][unresolved]
+                logits = self.model.diffusion_head(hidden).float()
+                logits[:, mask_id] = -torch.inf
+                probabilities = logits.softmax(dim=-1)
+                confidence, token_ids = probabilities.max(dim=-1)
+                remaining_steps = min(steps, length) - step
+                count = (confidence.numel() + remaining_steps - 1) // remaining_steps
+                selected = confidence.topk(count).indices
+                positions = unresolved.nonzero(as_tuple=False)[selected]
+                block[positions[:, 0], positions[:, 1]] = token_ids[selected]
+                nfe += 1
+            generated = torch.cat((generated, block), dim=1)
+            if eos_id is not None:
+                eos_positions = (generated[0] == eos_id).nonzero(as_tuple=False)
+                if eos_positions.numel():
+                    generated = generated[:, : int(eos_positions[0, 0]) + 1]
+                    break
+        output_ids = generated[0].tolist()
+        return self.tokenizer.decode(output_ids, skip_special_tokens=True).strip(), len(output_ids), nfe
 
     @torch.inference_mode()
     def generate(
         self,
-        adapter: EventAdapter,
+        adapter: nn.Module,
         features: torch.Tensor,
         window_mask: torch.Tensor,
         question: str,
@@ -404,6 +518,7 @@ class NemotronLanguageModel:
             past_key_values=cache,
             use_cache=True,
             cache_position=cache_position,
+            use_causal_mask=True,
         )
         next_logits = self.model.diffusion_head(output.last_hidden_state[:, -1:, :]).squeeze(1)
         eos_token_id = self.tokenizer.eos_token_id or self.model.config.eos_token_id
@@ -439,6 +554,7 @@ class NemotronLanguageModel:
                 past_key_values=cache,
                 use_cache=True,
                 cache_position=cache_position,
+                use_causal_mask=True,
             )
             next_logits = self.model.diffusion_head(output.last_hidden_state[:, -1:, :]).squeeze(1)
             nfe += 1

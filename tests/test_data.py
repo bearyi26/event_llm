@@ -1,10 +1,13 @@
 import csv
 import json
+from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from event_llm.baselines import VoxelFeatureExtractor
+from event_llm.evaluate import run_evaluation
 from event_llm.data import (
     Example,
     export_review_candidates,
@@ -12,6 +15,7 @@ from event_llm.data import (
     load_event_stream,
     load_eventgpt_examples,
     make_event_windows,
+    read_reviewed_examples,
     resolve_event_path,
     select_train_validation_examples,
 )
@@ -127,4 +131,63 @@ def test_train_validation_split_does_not_overlap_test_event(tmp_path: Path) -> N
     assert missing == 0
     assert examples[0].event_data not in {row.event_data for row in train + validation}
     assert not ({row.event_data for row in train} & {row.event_data for row in validation})
+
+
+def test_training_sizes_use_nested_subsets_and_fixed_validation(tmp_path: Path) -> None:
+    data_root = tmp_path / "datasets"
+    examples = _write_annotations(tmp_path / "annotations.json", count=30)
+    for example in examples:
+        _write_event_file(data_root / "event_npy" / example.event_data)
+
+    def split(count: int):
+        return select_train_validation_examples(
+            examples, [examples[0]], data_root, count, 3,
+            validation_fraction=0.25, seed=3,
+        )
+
+    small_train, small_validation, _ = split(4)
+    large_train, large_validation, _ = split(12)
+    assert small_train == large_train[:4]
+    assert small_validation == large_validation
+
+
+def test_voxelizes_event_time_and_polarity(tmp_path: Path) -> None:
+    event_file = tmp_path / "events.npy"
+    _write_event_file(event_file)
+    extractor = VoxelFeatureExtractor(window_ms=20, max_windows=2, pool_size=2)
+    voxels, mask = extractor.extract(event_file)
+    assert mask.tolist() == [True, True]
+    assert voxels.shape == (2, 64, 64, 10)
+    assert voxels[0, 0, 0, 0].item() == pytest.approx(np.log(2))
+    assert voxels[0, 56, 57, 9].item() == pytest.approx(np.log(2))
+    assert voxels[1, 24, 25, 0].item() == pytest.approx(np.log(2))
+
+
+def test_proposal_test_set_requires_all_categories(tmp_path: Path) -> None:
+    path = tmp_path / "test.jsonl"
+    rows = [
+        {
+            "id": str(i), "event_data": f"events/{i}.npy", "question": "q",
+            "answer": "a", "category": "object_recognition",
+        }
+        for i in range(100)
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="all three categories"):
+        read_reviewed_examples(path)
+    rows[0]["category"] = "action_interpretation"
+    rows[1]["category"] = "scene_relationships"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert len(read_reviewed_examples(path)) == 100
+
+
+def test_evaluation_rejects_a_different_test_file(tmp_path: Path) -> None:
+    test_file = tmp_path / "test.jsonl"
+    test_file.write_text("different data")
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "adapter.pt").touch()
+    (checkpoint / "config.json").write_text(json.dumps({"test_sha256": "incorrect"}))
+    with pytest.raises(ValueError, match="differs from the fixed test set"):
+        run_evaluation(Namespace(test_jsonl=str(test_file), checkpoint=str(checkpoint)))
 

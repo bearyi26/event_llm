@@ -116,11 +116,18 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--validation-limit", type=int, default=1_000)
     train.add_argument("--validation-fraction", type=float, default=0.05)
     train.add_argument("--epochs", type=int, default=1)
+    train.add_argument("--mode", choices=("autoregressive", "diffusion"), default="autoregressive")
+    train.add_argument("--backend", choices=("f3", "clip", "voxel"), default="f3")
+    train.add_argument("--clip-model", default="openai/clip-vit-large-patch14-336")
     train.add_argument("--gradient-accumulation-steps", type=int, default=8)
     train.add_argument("--learning-rate", type=float, default=1e-4)
     train.add_argument("--max-grad-norm", type=float, default=1.0)
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--device", default=None)
+    train.add_argument(
+        "--distributed", action="store_true",
+        help="Use all torchrun ranks for data-parallel training",
+    )
     train.add_argument("--f3-model", default="1280x720x20_patchff_ds1_small")
     train.add_argument("--lm-model", default="nvidia/Nemotron-Labs-Diffusion-3B")
     train.add_argument("--window-ms", type=int, default=20)
@@ -131,7 +138,7 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--transformer-layers", type=int, default=2)
     train.add_argument("--cache-dir", default="cache/f3")
     train.add_argument("--no-feature-cache", action="store_true")
-    train.add_argument("--output-dir", default="runs/f3_nemotron")
+    train.add_argument("--output-dir", default=None)
     train.set_defaults(handler=None)
 
     evaluate = commands.add_parser("evaluate", help="Generate answers and report latency/LLM scores")
@@ -142,6 +149,8 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--output-dir", default="runs/f3_nemotron/evaluation")
     evaluate.add_argument("--device", default=None)
     evaluate.add_argument("--max-new-tokens", type=int, default=128)
+    evaluate.add_argument("--diffusion-block-size", type=int, default=16)
+    evaluate.add_argument("--diffusion-steps", type=int, default=4)
     evaluate.add_argument("--cache-dir", default="cache/f3")
     evaluate.add_argument(
         "--use-feature-cache",

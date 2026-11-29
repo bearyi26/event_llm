@@ -1,6 +1,7 @@
 README.md
 pyproject.toml
 event_llm/__init__.py
+event_llm/baselines.py
 event_llm/cli.py
 event_llm/data.py
 event_llm/evaluate.py
