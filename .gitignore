@@ -1,0 +1,15 @@
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.venv/
+
+# Downloaded EventGPT data and generated experiment artifacts
+datasets/
+data/
+checkpoints/
+cache/
+runs/
+*.safetensors
+*.pth
+*.pt
+

@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from event_llm.data import (
+    export_review_candidates,
+    import_reviewed_csv,
+    load_eventgpt_examples,
+    read_reviewed_examples,
+    resolve_event_path,
+)
+
+
+DEFAULT_ANNOTATIONS = "datasets/EventGPT_Instruction_Subset.json"
+DEFAULT_DATA_ROOT = "datasets"
+
+
+def _add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--data-root", default=DEFAULT_DATA_ROOT)
+    parser.add_argument("--annotations", default=DEFAULT_ANNOTATIONS)
+
+
+def _validate_data(args: argparse.Namespace) -> None:
+    data_root = Path(args.data_root)
+    examples = load_eventgpt_examples(Path(args.annotations))
+    path_presence: dict[str, bool] = {}
+    for example in examples:
+        if example.event_data not in path_presence:
+            path_presence[example.event_data] = resolve_event_path(
+                data_root,
+                example.event_data,
+            ).is_file()
+    available = sum(path_presence.values())
+    report = {
+        "annotation_rows": len(examples),
+        "unique_event_files": len(path_presence),
+        "available_event_files": available,
+        "missing_event_files": len(path_presence) - available,
+        "data_root": str(data_root),
+    }
+    print(json.dumps(report, indent=2))
+    if args.require_complete and report["missing_event_files"]:
+        raise SystemExit(1)
+
+
+def _prepare_review(args: argparse.Namespace) -> None:
+    examples = load_eventgpt_examples(Path(args.annotations))
+    count = export_review_candidates(
+        examples,
+        Path(args.data_root),
+        Path(args.output),
+        count=args.count,
+        seed=args.seed,
+    )
+    print(
+        f"Wrote {count} unique-scene candidates to {args.output}. "
+        "Review each row, set keep to yes/no, and assign one category."
+    )
+
+
+def _import_review(args: argparse.Namespace) -> None:
+    examples = load_eventgpt_examples(Path(args.annotations))
+    count = import_reviewed_csv(
+        Path(args.input),
+        examples,
+        Path(args.data_root),
+        Path(args.output),
+        expected_count=args.expected_count,
+    )
+    print(f"Wrote {count} manually checked examples to {args.output}")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="event-llm",
+        description="Train and evaluate the frozen-F3/frozen-Nemotron event-language adapter.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    validate = commands.add_parser("validate-data", help="Check annotations and downloaded event files")
+    _add_dataset_arguments(validate)
+    validate.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Exit with status 1 if any referenced event files are missing",
+    )
+    validate.set_defaults(handler=_validate_data)
+
+    prepare = commands.add_parser(
+        "prepare-review",
+        help="Sample unique event streams for the manually checked test set",
+    )
+    _add_dataset_arguments(prepare)
+    prepare.add_argument("--output", default="data/test_review.csv")
+    prepare.add_argument("--count", type=int, default=100)
+    prepare.add_argument("--seed", type=int, default=42)
+    prepare.set_defaults(handler=_prepare_review)
+
+    import_review = commands.add_parser(
+        "import-review",
+        help="Convert the completed review CSV into the fixed test JSONL",
+    )
+    _add_dataset_arguments(import_review)
+    import_review.add_argument("--input", default="data/test_review.csv")
+    import_review.add_argument("--output", default="data/test.jsonl")
+    import_review.add_argument("--expected-count", type=int, default=100)
+    import_review.set_defaults(handler=_import_review)
+
+    train = commands.add_parser("train", help="Train the event-to-language adapter")
+    _add_dataset_arguments(train)
+    train.add_argument("--test-jsonl", default="data/test.jsonl")
+    train.add_argument("--test-count", type=int, default=100)
+    train.add_argument("--train-limit", type=int, default=20_000)
+    train.add_argument("--validation-limit", type=int, default=1_000)
+    train.add_argument("--validation-fraction", type=float, default=0.05)
+    train.add_argument("--epochs", type=int, default=1)
+    train.add_argument("--gradient-accumulation-steps", type=int, default=8)
+    train.add_argument("--learning-rate", type=float, default=1e-4)
+    train.add_argument("--max-grad-norm", type=float, default=1.0)
+    train.add_argument("--seed", type=int, default=42)
+    train.add_argument("--device", default=None)
+    train.add_argument("--f3-model", default="1280x720x20_patchff_ds1_small")
+    train.add_argument("--lm-model", default="nvidia/Nemotron-Labs-Diffusion-3B")
+    train.add_argument("--window-ms", type=int, default=20)
+    train.add_argument("--max-windows", type=int, default=5)
+    train.add_argument("--pool-size", type=int, default=8)
+    train.add_argument("--adapter-hidden-size", type=int, default=512)
+    train.add_argument("--attention-heads", type=int, default=8)
+    train.add_argument("--transformer-layers", type=int, default=2)
+    train.add_argument("--cache-dir", default="cache/f3")
+    train.add_argument("--no-feature-cache", action="store_true")
+    train.add_argument("--output-dir", default="runs/f3_nemotron")
+    train.set_defaults(handler=None)
+
+    evaluate = commands.add_parser("evaluate", help="Generate answers and report latency/LLM scores")
+    evaluate.add_argument("--data-root", default=DEFAULT_DATA_ROOT)
+    evaluate.add_argument("--test-jsonl", default="data/test.jsonl")
+    evaluate.add_argument("--test-count", type=int, default=100)
+    evaluate.add_argument("--checkpoint", default="runs/f3_nemotron")
+    evaluate.add_argument("--output-dir", default="runs/f3_nemotron/evaluation")
+    evaluate.add_argument("--device", default=None)
+    evaluate.add_argument("--max-new-tokens", type=int, default=128)
+    evaluate.add_argument("--cache-dir", default="cache/f3")
+    evaluate.add_argument(
+        "--use-feature-cache",
+        action="store_true",
+        help="Reuse cached F3 features (latency will not measure raw event processing)",
+    )
+    evaluate.add_argument("--score", action="store_true")
+    evaluate.add_argument("--scorer-model", default=None)
+    evaluate.add_argument("--scorer-base-url", default=None)
+    evaluate.add_argument("--scorer-timeout", type=float, default=60)
+    evaluate.set_defaults(handler=None)
+
+    return parser
+
+
+def main() -> None:
+    parser = _build_parser()
+    args = parser.parse_args()
+    if args.command == "train":
+        from event_llm.train import run_training
+
+        run_training(args)
+        return
+    if args.command == "evaluate":
+        from event_llm.evaluate import run_evaluation
+
+        run_evaluation(args)
+        return
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    main()
+

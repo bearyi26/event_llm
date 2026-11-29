@@ -1,0 +1,17 @@
+README.md
+pyproject.toml
+event_llm/__init__.py
+event_llm/cli.py
+event_llm/data.py
+event_llm/evaluate.py
+event_llm/models.py
+event_llm/scoring.py
+event_llm/train.py
+event_llm.egg-info/PKG-INFO
+event_llm.egg-info/SOURCES.txt
+event_llm.egg-info/dependency_links.txt
+event_llm.egg-info/entry_points.txt
+event_llm.egg-info/requires.txt
+event_llm.egg-info/top_level.txt
+tests/test_adapter.py
+tests/test_data.py

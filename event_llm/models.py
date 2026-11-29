@@ -1,0 +1,449 @@
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from event_llm.data import Example, load_event_stream, make_event_windows, resolve_event_path
+
+
+DEFAULT_F3_MODEL = "1280x720x20_patchff_ds1_small"
+DEFAULT_LM_MODEL = "nvidia/Nemotron-Labs-Diffusion-3B"
+
+
+class F3FeatureExtractor:
+    def __init__(
+        self,
+        device: torch.device,
+        model_name: str = DEFAULT_F3_MODEL,
+        window_ms: int = 20,
+        max_windows: int = 5,
+        pool_size: int = 8,
+    ) -> None:
+        self.device = device
+        self.model_name = model_name
+        self.window_ms = window_ms
+        self.max_windows = max_windows
+        self.pool_size = pool_size
+        self.model = torch.hub.load(
+            "grasp-lyrl/fast-feature-fields",
+            "f3",
+            name=model_name,
+            pretrained=True,
+            compile=False,
+            return_feat=True,
+            return_logits=False,
+        ).to(device)
+        self.model.eval()
+        for parameter in self.model.parameters():
+            parameter.requires_grad_(False)
+
+    def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
+        event_data = load_event_stream(event_file)
+        windows = make_event_windows(
+            event_data,
+            window_ms=self.window_ms,
+            max_windows=self.max_windows,
+        )
+        feature_rows: list[torch.Tensor | None] = [None] * self.max_windows
+        feature_dim: int | None = None
+
+        with torch.inference_mode():
+            for index, window in enumerate(windows):
+                if not window.has_events:
+                    continue
+                points = torch.from_numpy(window.points).to(self.device)
+                event_counts = torch.tensor(
+                    [points.shape[0]],
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                features = self.model(points, event_counts)
+                if isinstance(features, (tuple, list)):
+                    features = features[-1]
+                if not isinstance(features, torch.Tensor) or features.ndim != 4:
+                    raise RuntimeError(
+                        "F3 must return a rank-4 feature tensor when return_feat=True; "
+                        f"received {type(features).__name__}"
+                    )
+
+                # F3 returns (batch, width, height, channels); adaptive pooling
+                # only depends on the two spatial axes, so preserve that order.
+                spatial = features.permute(0, 3, 1, 2).float()
+                pooled = F.adaptive_avg_pool2d(
+                    spatial,
+                    (self.pool_size, self.pool_size),
+                )[0].permute(1, 2, 0)
+                feature_dim = pooled.shape[-1]
+                feature_rows[index] = pooled.cpu().to(torch.float16)
+
+        if feature_dim is None:
+            raise RuntimeError(f"No non-empty event windows found in {event_file}")
+        features = torch.zeros(
+            self.max_windows,
+            self.pool_size,
+            self.pool_size,
+            feature_dim,
+            dtype=torch.float16,
+        )
+        window_mask = torch.zeros(self.max_windows, dtype=torch.bool)
+        for index, row in enumerate(feature_rows):
+            if row is not None:
+                if row.shape[-1] != feature_dim:
+                    raise RuntimeError("F3 returned inconsistent feature dimensions")
+                features[index] = row
+                window_mask[index] = True
+        return features, window_mask
+
+
+class FeatureCache:
+    def __init__(
+        self,
+        extractor: F3FeatureExtractor,
+        data_root: Path,
+        cache_dir: Path,
+        enabled: bool = True,
+    ) -> None:
+        self.extractor = extractor
+        self.data_root = data_root
+        self.cache_dir = cache_dir
+        self.enabled = enabled
+
+    def _cache_path(self, example: Example, event_file: Path) -> Path:
+        stat = event_file.stat()
+        cache_identity = "|".join(
+            (
+                example.event_data,
+                self.extractor.model_name,
+                str(self.extractor.window_ms),
+                str(self.extractor.max_windows),
+                str(self.extractor.pool_size),
+                str(stat.st_size),
+                str(stat.st_mtime_ns),
+            )
+        )
+        digest = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()
+        return self.cache_dir / f"{digest}.pt"
+
+    def get(self, example: Example) -> tuple[torch.Tensor, torch.Tensor]:
+        event_file = resolve_event_path(self.data_root, example.event_data)
+        if not event_file.is_file():
+            raise FileNotFoundError(f"Event data is missing: {event_file}")
+        cache_file = self._cache_path(example, event_file)
+        if self.enabled and cache_file.is_file():
+            payload = torch.load(cache_file, map_location="cpu", weights_only=True)
+            return payload["features"], payload["window_mask"]
+
+        features, window_mask = self.extractor.extract(event_file)
+        if self.enabled:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            temporary_file = cache_file.with_suffix(f".{os.getpid()}.tmp")
+            torch.save(
+                {"features": features, "window_mask": window_mask},
+                temporary_file,
+            )
+            os.replace(temporary_file, cache_file)
+        return features, window_mask
+
+
+class EventAdapter(nn.Module):
+    def __init__(
+        self,
+        feature_dim: int,
+        lm_hidden_size: int,
+        max_windows: int = 5,
+        pool_size: int = 8,
+        adapter_hidden_size: int = 512,
+        attention_heads: int = 8,
+        transformer_layers: int = 2,
+    ) -> None:
+        super().__init__()
+        token_count = max_windows * pool_size * pool_size
+        if adapter_hidden_size % attention_heads:
+            raise ValueError("adapter_hidden_size must be divisible by attention_heads")
+        self.max_windows = max_windows
+        self.pool_size = pool_size
+        self.input_projection = nn.Linear(feature_dim, adapter_hidden_size)
+        self.window_embedding = nn.Embedding(max_windows, adapter_hidden_size)
+        self.spatial_embedding = nn.Parameter(
+            torch.zeros(1, pool_size * pool_size, adapter_hidden_size)
+        )
+        self.position_embedding = nn.Parameter(torch.zeros(1, token_count, adapter_hidden_size))
+        layer = nn.TransformerEncoderLayer(
+            d_model=adapter_hidden_size,
+            nhead=attention_heads,
+            dim_feedforward=adapter_hidden_size * 2,
+            batch_first=True,
+            norm_first=True,
+            activation="gelu",
+        )
+        self.temporal_aggregator = nn.TransformerEncoder(
+            layer,
+            num_layers=transformer_layers,
+            enable_nested_tensor=False,
+        )
+        self.output_projection = nn.Linear(adapter_hidden_size, lm_hidden_size)
+        nn.init.trunc_normal_(self.spatial_embedding, std=0.02)
+        nn.init.trunc_normal_(self.position_embedding, std=0.02)
+
+    def forward(
+        self,
+        features: torch.Tensor,
+        window_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if features.ndim != 5:
+            raise ValueError("features must have shape (batch, windows, grid, grid, channels)")
+        batch, windows, height, width, channels = features.shape
+        if (windows, height, width) != (
+            self.max_windows,
+            self.pool_size,
+            self.pool_size,
+        ):
+            raise ValueError("feature tensor dimensions do not match this adapter")
+        if window_mask.shape != (batch, self.max_windows):
+            raise ValueError("window_mask must have shape (batch, max_windows)")
+
+        tokens_per_window = self.pool_size * self.pool_size
+        tokens = features.reshape(batch, -1, channels).float()
+        tokens = self.input_projection(tokens)
+        window_ids = torch.arange(self.max_windows, device=features.device)
+        window_ids = window_ids.repeat_interleave(tokens_per_window)
+        tokens = tokens + self.window_embedding(window_ids).unsqueeze(0)
+        tokens = tokens + self.spatial_embedding.repeat(1, self.max_windows, 1)
+        tokens = tokens + self.position_embedding
+
+        token_mask = window_mask.bool().repeat_interleave(tokens_per_window, dim=1)
+        tokens = self.temporal_aggregator(
+            tokens,
+            src_key_padding_mask=~token_mask,
+        )
+        projected = self.output_projection(tokens)
+        projected = projected.masked_fill(~token_mask.unsqueeze(-1), 0)
+        return projected, token_mask
+
+
+class NemotronLanguageModel:
+    def __init__(
+        self,
+        model_name: str = DEFAULT_LM_MODEL,
+        device: torch.device | None = None,
+    ) -> None:
+        from transformers import AutoModel, AutoTokenizer
+
+        if device is None:
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device
+        self.dtype = (
+            torch.bfloat16
+            if device.type == "cuda" and torch.cuda.is_bf16_supported()
+            else torch.float32
+        )
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            model_name,
+            trust_remote_code=True,
+        )
+        self.model = AutoModel.from_pretrained(
+            model_name,
+            trust_remote_code=True,
+            torch_dtype=self.dtype,
+            attn_implementation="sdpa",
+        ).to(device)
+        self.model.eval()
+        for parameter in self.model.parameters():
+            parameter.requires_grad_(False)
+        self._use_causal_attention()
+
+    @property
+    def hidden_size(self) -> int:
+        return int(self.model.config.hidden_size)
+
+    def _use_causal_attention(self) -> None:
+        for layer in self.model.encoder.layers:
+            attention = getattr(layer, "self_attn", None)
+            if attention is not None and hasattr(attention, "diffusion_lm"):
+                attention.diffusion_lm = False
+
+    def _prompt_ids(self, question: str) -> torch.Tensor:
+        ids = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": question}],
+            tokenize=True,
+            add_generation_prompt=True,
+            return_tensors="pt",
+        )
+        if isinstance(ids, dict):
+            ids = ids["input_ids"]
+        if ids.ndim == 1:
+            ids = ids.unsqueeze(0)
+        return ids.to(self.device)
+
+    def _answer_ids(self, answer: str) -> torch.Tensor:
+        ids = self.tokenizer(
+            answer,
+            add_special_tokens=False,
+            return_tensors="pt",
+        ).input_ids
+        eos_token_id = self.tokenizer.eos_token_id or self.model.config.eos_token_id
+        if eos_token_id is None:
+            raise RuntimeError("Nemotron tokenizer/model does not define an EOS token")
+        if ids.shape[1] == 0:
+            raise ValueError("Reference answer tokenized to an empty sequence")
+        ids = ids.to(self.device)
+        if int(ids[0, -1]) != int(eos_token_id):
+            ids = torch.cat(
+                (
+                    ids,
+                    torch.tensor([[eos_token_id]], device=self.device, dtype=ids.dtype),
+                ),
+                dim=1,
+            )
+        return ids
+
+    def _embeddings(
+        self,
+        adapter: EventAdapter,
+        features: torch.Tensor,
+        window_mask: torch.Tensor,
+        question: str,
+        answer: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        self._use_causal_attention()
+        features = features.unsqueeze(0).to(self.device, dtype=torch.float32)
+        window_mask = window_mask.unsqueeze(0).to(self.device)
+        event_embeddings, event_mask = adapter(features, window_mask)
+        event_embeddings = event_embeddings.to(self.dtype)
+
+        prompt_ids = self._prompt_ids(question)
+        embedding_layer = self.model.get_input_embeddings()
+        prompt_embeddings = embedding_layer(prompt_ids)
+        embeddings = torch.cat((event_embeddings, prompt_embeddings), dim=1)
+        attention_mask = torch.cat(
+            (event_mask.long(), torch.ones_like(prompt_ids)),
+            dim=1,
+        )
+
+        labels: torch.Tensor | None = None
+        if answer is not None:
+            answer_ids = self._answer_ids(answer)
+            answer_embeddings = embedding_layer(answer_ids)
+            embeddings = torch.cat((embeddings, answer_embeddings), dim=1)
+            attention_mask = torch.cat((attention_mask, torch.ones_like(answer_ids)), dim=1)
+            labels = torch.full(
+                (1, embeddings.shape[1]),
+                -100,
+                dtype=torch.long,
+                device=self.device,
+            )
+            labels[:, -answer_ids.shape[1] :] = answer_ids
+        return embeddings, attention_mask, labels
+
+    def loss(
+        self,
+        adapter: EventAdapter,
+        features: torch.Tensor,
+        window_mask: torch.Tensor,
+        question: str,
+        answer: str,
+    ) -> torch.Tensor:
+        embeddings, attention_mask, labels = self._embeddings(
+            adapter,
+            features,
+            window_mask,
+            question,
+            answer,
+        )
+        if labels is None:
+            raise RuntimeError("Reference-answer labels were not constructed")
+        outputs = self.model.encoder(
+            inputs_embeds=embeddings,
+            attention_mask=attention_mask,
+            use_cache=False,
+        )
+        logits = self.model.diffusion_head(outputs.last_hidden_state)
+        shift_logits = logits[:, :-1, :].float().contiguous()
+        shift_labels = labels[:, 1:].contiguous()
+        if not (shift_labels != -100).any():
+            raise RuntimeError("No answer tokens are available for the language-model loss")
+        return F.cross_entropy(
+            shift_logits.view(-1, shift_logits.shape[-1]),
+            shift_labels.view(-1),
+            ignore_index=-100,
+        )
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        adapter: EventAdapter,
+        features: torch.Tensor,
+        window_mask: torch.Tensor,
+        question: str,
+        max_new_tokens: int = 128,
+    ) -> tuple[str, int, int]:
+        if max_new_tokens <= 0:
+            raise ValueError("max_new_tokens must be positive")
+        embeddings, attention_mask, _ = self._embeddings(
+            adapter,
+            features,
+            window_mask,
+            question,
+        )
+        from transformers.cache_utils import DynamicCache
+
+        batch_size, prompt_length, _ = embeddings.shape
+        cache = DynamicCache()
+        cache_position = torch.arange(prompt_length, device=self.device)
+        position_ids = cache_position.unsqueeze(0).expand(batch_size, -1)
+        output = self.model.encoder(
+            inputs_embeds=embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=cache,
+            use_cache=True,
+            cache_position=cache_position,
+        )
+        next_logits = self.model.diffusion_head(output.last_hidden_state[:, -1:, :]).squeeze(1)
+        eos_token_id = self.tokenizer.eos_token_id or self.model.config.eos_token_id
+        generated: list[torch.Tensor] = []
+        nfe = 1
+
+        for step in range(max_new_tokens):
+            next_token = next_logits.argmax(dim=-1, keepdim=True)
+            generated.append(next_token)
+            if eos_token_id is not None and int(next_token[0, 0]) == int(eos_token_id):
+                break
+            if step == max_new_tokens - 1:
+                break
+
+            next_position = prompt_length + step
+            cache_position = torch.tensor([next_position], device=self.device)
+            position_ids = cache_position.unsqueeze(0).expand(batch_size, -1)
+            step_attention_mask = torch.cat(
+                (
+                    attention_mask,
+                    torch.ones(
+                        (batch_size, step + 1),
+                        dtype=attention_mask.dtype,
+                        device=self.device,
+                    ),
+                ),
+                dim=1,
+            )
+            output = self.model.encoder(
+                input_ids=next_token,
+                attention_mask=step_attention_mask,
+                position_ids=position_ids,
+                past_key_values=cache,
+                use_cache=True,
+                cache_position=cache_position,
+            )
+            next_logits = self.model.diffusion_head(output.last_hidden_state[:, -1:, :]).squeeze(1)
+            nfe += 1
+
+        output_ids = torch.cat(generated, dim=1)[0].tolist()
+        text = self.tokenizer.decode(output_ids, skip_special_tokens=True).strip()
+        return text, len(output_ids), nfe
+
