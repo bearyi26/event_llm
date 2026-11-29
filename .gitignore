@@ -5,7 +5,6 @@ __pycache__/
 
 # Downloaded EventGPT data and generated experiment artifacts
 datasets/
-data/
 checkpoints/
 cache/
 runs/

@@ -170,11 +170,54 @@ torchrun --standalone --nproc-per-node=2 -m event_llm.cli train \
   --distributed --data-root "$DATA_ROOT" \
   --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" \
   --test-jsonl data/test.jsonl --train-limit 20000 \
+  --micro-batch-size 2 --log-every 25 \
   --output-dir runs/f3_nemotron
+```
+
+For the frozen snapshot on this machine, run the following from the repository
+root. Wait for the current training run to finish, or stop it first; an
+interrupted epoch cannot be resumed. The separate output directory avoids
+overwriting the current run.
+
+```bash
+cd /workspace/event_llm
+.venv/bin/torchrun --standalone --nproc-per-node=2 -m event_llm.cli train \
+  --distributed \
+  --data-root /workspace/eventgpt_snapshot_20261129T210740Z \
+  --annotations /workspace/eventgpt_snapshot_20261129T210740Z/EventGPT_Instruction_Subset.json \
+  --test-jsonl /workspace/eventgpt_snapshot_20261129T210740Z/test.jsonl \
+  --train-limit 20000 --validation-limit 1000 --seed 42 \
+  --micro-batch-size 2 --log-every 5 \
+  --output-dir runs/f3_nemotron_batched
+```
+
+In another terminal, monitor progress with:
+
+```bash
+tail -f /workspace/event_llm/runs/f3_nemotron_batched/progress.jsonl
 ```
 
 `--gradient-accumulation-steps` remains the global number of examples per
 optimizer update, split across ranks; the final incomplete group is retained.
+`--micro-batch-size` is the maximum examples per GPU forward pass, and defaults
+to 1 to preserve existing behavior. For autoregressive training, try 2 and
+increase it if memory and throughput measurements allow. With the default
+global accumulation of 8 on two GPUs, the largest effective micro-batch per
+GPU is 4. Larger batches can run out of memory depending on answer lengths.
+Diffusion mode currently requires a micro-batch size of 1 because its attention
+does not support padding correctly.
+
+Rank 0 prints training and validation progress on the first step, every
+`--log-every` optimizer updates or validation micro-batches, and at phase end,
+and writes the same information to
+`progress.jsonl` in the output directory. It includes examples processed,
+running loss, elapsed time, an estimated remaining time for the current phase,
+and rank 0's allocated and reserved GPU memory. The estimate can vary,
+especially while features are first cached. `train_metrics.jsonl` contains
+epoch summaries. These logs are replaced at the start of a new run; use a
+different output directory for each run. Checkpoints are still saved only
+after an epoch, and training cannot resume an interrupted epoch.
+
 Alternatively, run independent training sizes on `--device cuda:0` and
 `--device cuda:1` with separate output directories. Avoid overlapping GPU jobs
 during latency measurements. GPU utilization depends on event loading, caching,

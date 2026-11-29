@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 
 from event_llm.data import (
+    Example,
     load_eventgpt_examples,
     read_reviewed_examples,
     select_train_validation_examples,
@@ -54,6 +55,73 @@ def _save_checkpoint(
     config_tmp.replace(output_dir / "config.json")
 
 
+def _batch_loss(
+    examples: list[Example],
+    feature_cache: FeatureCache,
+    language_model: NemotronLanguageModel,
+    adapter: torch.nn.Module,
+    mode: str,
+) -> torch.Tensor:
+    items = [feature_cache.get(example) for example in examples]
+    if len(examples) == 1:
+        loss_fn = language_model.diffusion_loss if mode == "diffusion" else language_model.loss
+        return loss_fn(adapter, *items[0], examples[0].question, examples[0].answer)
+    if mode != "autoregressive":
+        raise ValueError("Micro-batches larger than one require autoregressive mode")
+    return language_model.batch_loss(
+        adapter,
+        torch.stack([item[0] for item in items]),
+        torch.stack([item[1] for item in items]),
+        [example.question for example in examples],
+        [example.answer for example in examples],
+    )
+
+
+def _log_progress(
+    handle: Any,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    epoch: int,
+    phase: str,
+    completed: int,
+    total: int,
+    losses: list[float],
+    started: float,
+) -> None:
+    totals = torch.tensor([sum(losses), len(losses)], device=device, dtype=torch.float64)
+    if world_size > 1:
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+    if rank != 0:
+        return
+    elapsed = time.perf_counter() - started
+    record = {
+        "epoch": epoch,
+        "phase": phase,
+        "completed_examples": completed,
+        "total_examples": total,
+        "mean_loss": (totals[0] / totals[1]).item(),
+        "elapsed_seconds": elapsed,
+        "estimated_remaining_seconds": elapsed * (total - completed) / completed,
+        "rank0_gpu_allocated_gib": (
+            torch.cuda.memory_allocated(device) / 1024**3 if device.type == "cuda" else None
+        ),
+        "rank0_gpu_reserved_gib": (
+            torch.cuda.memory_reserved(device) / 1024**3 if device.type == "cuda" else None
+        ),
+    }
+    assert handle is not None
+    handle.write(json.dumps(record) + "\n")
+    handle.flush()
+    print(
+        f"epoch={epoch} phase={phase} examples={completed}/{total} "
+        f"loss={record['mean_loss']:.4f} elapsed={elapsed:.1f}s "
+        f"eta={record['estimated_remaining_seconds']:.1f}s "
+        f"rank0_gpu_reserved_gib={record['rank0_gpu_reserved_gib']}",
+        flush=True,
+    )
+
+
 def run_training(args: Any) -> None:
     if not args.distributed:
         device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
@@ -75,10 +143,13 @@ def run_training(args: Any) -> None:
 
 
 def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -> None:
-    if args.epochs <= 0 or args.gradient_accumulation_steps <= 0:
-        raise ValueError("epochs and gradient_accumulation_steps must be positive")
+    if (args.epochs <= 0 or args.gradient_accumulation_steps <= 0
+            or args.micro_batch_size <= 0 or args.log_every <= 0):
+        raise ValueError("epochs, gradient accumulation, micro-batch size, and log interval must be positive")
     if args.mode == "diffusion" and args.backend != "f3":
         raise ValueError("The diffusion comparison uses the F3 encoder")
+    if args.mode == "diffusion" and args.micro_batch_size != 1:
+        raise ValueError("Diffusion mode requires --micro-batch-size 1")
     _set_seed(args.seed)
     data_root = Path(args.data_root)
     annotation_file = Path(args.annotations)
@@ -120,8 +191,10 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         print(
             f"Training examples: {len(train_examples)}; "
             f"validation examples: {len(validation_examples)}; "
-            f"fixed test examples: {len(test_examples)}"
+            f"fixed test examples: {len(test_examples)}",
+            flush=True,
         )
+        print("Initializing event encoder, language model, and feature cache...", flush=True)
     extractor_config = {
         "backend": args.backend,
         "f3_model": args.f3_model,
@@ -160,6 +233,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     output_dir = Path(args.output_dir or default_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_file = output_dir / "train_metrics.jsonl"
+    progress_file = output_dir / "progress.jsonl"
     best_validation_loss = float("inf")
     model_config = {
         **adapter_config,
@@ -171,6 +245,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "validation_fraction": args.validation_fraction,
         "epochs": args.epochs,
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
+        "micro_batch_size": args.micro_batch_size,
         "learning_rate": args.learning_rate,
         "max_grad_norm": args.max_grad_norm,
         "mode": args.mode,
@@ -183,12 +258,9 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             json.dumps([example.id for example in validation_examples]).encode("utf-8")
         ).hexdigest(),
     }
-    loss_fn = (
-        language_model.diffusion_loss if args.mode == "diffusion" else language_model.loss
-    )
-
     metrics_context = metrics_file.open("w", encoding="utf-8") if rank == 0 else nullcontext(None)
-    with metrics_context as metrics_handle:
+    progress_context = progress_file.open("w", encoding="utf-8") if rank == 0 else nullcontext(None)
+    with metrics_context as metrics_handle, progress_context as progress_handle:
         for epoch in range(1, args.epochs + 1):
             if world_size > 1:
                 dist.barrier()
@@ -203,17 +275,12 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                     group_start : group_start + args.gradient_accumulation_steps
                 ]
                 optimizer.zero_grad(set_to_none=True)
-                for example in group[rank::world_size]:
-                    features, window_mask = feature_cache.get(example)
-                    loss = loss_fn(
-                        adapter,
-                        features,
-                        window_mask,
-                        example.question,
-                        example.answer,
-                    )
-                    (loss / len(group)).backward()
-                    train_losses.append(float(loss.detach().item()))
+                local_group = group[rank::world_size]
+                for batch_start in range(0, len(local_group), args.micro_batch_size):
+                    batch = local_group[batch_start:batch_start + args.micro_batch_size]
+                    loss = _batch_loss(batch, feature_cache, language_model, adapter, args.mode)
+                    (loss * (len(batch) / len(group))).backward()
+                    train_losses.extend([float(loss.detach().item())] * len(batch))
                 if world_size > 1:
                     gradients = []
                     for parameter in adapter.parameters():
@@ -229,22 +296,34 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         offset += size
                 torch.nn.utils.clip_grad_norm_(adapter.parameters(), args.max_grad_norm)
                 optimizer.step()
+                completed = group_start + len(group)
+                step = group_start // args.gradient_accumulation_steps + 1
+                if step == 1 or step % args.log_every == 0 or completed == len(shuffled):
+                    _log_progress(
+                        progress_handle, rank, world_size, device, epoch, "train",
+                        completed, len(shuffled), train_losses, epoch_started,
+                    )
 
             validation_loss: float | None = None
             if validation_examples:
                 adapter.eval()
                 validation_losses: list[float] = []
+                validation_started = time.perf_counter()
+                validation_group_size = args.micro_batch_size * world_size
                 with torch.no_grad():
-                    for example in validation_examples[rank::world_size]:
-                        features, window_mask = feature_cache.get(example)
-                        loss = loss_fn(
-                            adapter,
-                            features,
-                            window_mask,
-                            example.question,
-                            example.answer,
-                        )
-                        validation_losses.append(float(loss.item()))
+                    for start in range(0, len(validation_examples), validation_group_size):
+                        group = validation_examples[start:start + validation_group_size]
+                        batch = group[rank::world_size]
+                        if batch:
+                            loss = _batch_loss(batch, feature_cache, language_model, adapter, args.mode)
+                            validation_losses.extend([float(loss.item())] * len(batch))
+                        completed = start + len(group)
+                        step = start // validation_group_size + 1
+                        if step == 1 or step % args.log_every == 0 or completed == len(validation_examples):
+                            _log_progress(
+                                progress_handle, rank, world_size, device, epoch, "validation",
+                                completed, len(validation_examples), validation_losses, validation_started,
+                            )
                 totals = torch.tensor(
                     [sum(validation_losses), len(validation_losses)], device=device, dtype=torch.float64
                 )

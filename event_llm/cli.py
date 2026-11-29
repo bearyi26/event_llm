@@ -129,6 +129,14 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--backend", choices=("f3", "clip", "voxel"), default="f3")
     train.add_argument("--clip-model", default="openai/clip-vit-large-patch14-336")
     train.add_argument("--gradient-accumulation-steps", type=int, default=8)
+    train.add_argument(
+        "--micro-batch-size", type=int, default=1,
+        help="Maximum examples per GPU forward pass (autoregressive mode only)",
+    )
+    train.add_argument(
+        "--log-every", type=int, default=25,
+        help="Log progress every N optimizer updates or validation micro-batches",
+    )
     train.add_argument("--learning-rate", type=float, default=1e-4)
     train.add_argument("--max-grad-norm", type=float, default=1.0)
     train.add_argument("--seed", type=int, default=42)

@@ -399,6 +399,60 @@ class NemotronLanguageModel:
             shift_labels[answer_positions],
         )
 
+    def batch_loss(
+        self,
+        adapter: nn.Module,
+        features: torch.Tensor,
+        window_mask: torch.Tensor,
+        questions: list[str],
+        answers: list[str],
+    ) -> torch.Tensor:
+        if not questions or len(questions) != len(answers) or features.shape[0] != len(questions):
+            raise ValueError("Batch features, questions, and answers must have the same nonzero length")
+        if window_mask.shape[0] != len(questions):
+            raise ValueError("Batch window masks must match the number of questions")
+        if len(questions) == 1:
+            return self.loss(adapter, features[0], window_mask[0], questions[0], answers[0])
+
+        self._use_causal_attention()
+        event_embeddings, event_mask = adapter(
+            features.to(self.device, dtype=torch.float32), window_mask.to(self.device)
+        )
+        event_embeddings = event_embeddings.to(self.dtype)
+        embedding_layer = self.model.get_input_embeddings()
+        embeddings, masks, labels = [], [], []
+        for i, (question, answer) in enumerate(zip(questions, answers, strict=True)):
+            prompt_ids, answer_ids = self._prompt_ids(question), self._answer_ids(answer)
+            tokens = torch.cat((prompt_ids, answer_ids), dim=1)
+            text_embeddings = embedding_layer(tokens)[0]
+            embeddings.append(torch.cat((event_embeddings[i], text_embeddings), dim=0))
+            masks.append(torch.cat((event_mask[i].long(), torch.ones_like(tokens[0]))))
+            labels.append(torch.cat((
+                torch.full((event_mask.shape[1] + prompt_ids.shape[1],), -100,
+                           dtype=torch.long, device=self.device),
+                answer_ids[0],
+            )))
+        embeddings_batch = nn.utils.rnn.pad_sequence(embeddings, batch_first=True)
+        attention_mask = nn.utils.rnn.pad_sequence(masks, batch_first=True, padding_value=0)
+        labels_batch = nn.utils.rnn.pad_sequence(labels, batch_first=True, padding_value=-100)
+        outputs = self.model.encoder(
+            inputs_embeds=embeddings_batch,
+            attention_mask=attention_mask,
+            use_cache=False,
+            use_causal_mask=True,
+        )
+        shift_labels = labels_batch[:, 1:]
+        answer_positions = shift_labels != -100
+        if not answer_positions.any(dim=1).all():
+            raise RuntimeError("No answer tokens are available for a language-model loss")
+        hidden = outputs.last_hidden_state[:, :-1, :][answer_positions]
+        logits = self.model.diffusion_head(hidden).float()
+        token_losses = F.cross_entropy(logits, shift_labels[answer_positions], reduction="none")
+        sample_ids = answer_positions.nonzero(as_tuple=True)[0]
+        sample_losses = torch.zeros(len(questions), device=self.device, dtype=token_losses.dtype)
+        sample_losses = sample_losses.scatter_add(0, sample_ids, token_losses)
+        return (sample_losses / answer_positions.sum(dim=1)).mean()
+
     def diffusion_loss(
         self,
         adapter: nn.Module,

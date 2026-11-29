@@ -1,6 +1,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+import copy
 from types import SimpleNamespace
 from transformers.tokenization_utils_base import BatchEncoding
 
@@ -95,6 +96,53 @@ def test_loss_masks_prefix_and_projects_only_answer_positions() -> None:
     loss = lm.loss(None, None, None, "question", "answer")
     expected = F.cross_entropy(head(embeddings[:, 2:4, :].reshape(2, 4)), labels[:, 3:].reshape(-1))
     assert torch.allclose(loss, expected)
+
+
+def test_micro_batch_matches_mean_individual_losses_and_gradients() -> None:
+    torch.manual_seed(7)
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device = torch.device("cpu")
+    lm.dtype = torch.float32
+    embedding = torch.nn.Embedding(20, 4)
+    head = torch.nn.Linear(4, 20)
+
+    class Encoder:
+        layers = []
+
+        def __call__(self, *, inputs_embeds, attention_mask, use_causal_mask, **kwargs):
+            assert use_causal_mask
+            masked = inputs_embeds * attention_mask.unsqueeze(-1)
+            return SimpleNamespace(last_hidden_state=masked.cumsum(dim=1))
+
+    lm.model = SimpleNamespace(
+        encoder=Encoder(), diffusion_head=head, get_input_embeddings=lambda: embedding,
+    )
+    lm._prompt_ids = lambda q: torch.tensor([[1, 2]] if q == "short" else [[1, 2, 3, 4]])
+    lm._answer_ids = lambda a: torch.tensor([[5, 6]] if a == "short" else [[7, 8, 9]])
+
+    class Adapter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = torch.nn.Linear(3, 4)
+
+        def forward(self, features, mask):
+            return self.projection(features), mask
+
+    batch_adapter = Adapter()
+    single_adapter = copy.deepcopy(batch_adapter)
+    features = torch.randn(2, 2, 3)
+    masks = torch.tensor([[True, False], [True, True]])
+    questions, answers = ["short", "long"], ["long", "short"]
+    batch_loss = lm.batch_loss(batch_adapter, features, masks, questions, answers)
+    single_loss = torch.stack([
+        lm.loss(single_adapter, features[i], masks[i], questions[i], answers[i])
+        for i in range(2)
+    ]).mean()
+    batch_loss.backward()
+    single_loss.backward()
+    assert torch.allclose(batch_loss, single_loss, atol=1e-6)
+    assert torch.allclose(batch_adapter.projection.weight.grad,
+                          single_adapter.projection.weight.grad, atol=1e-6)
 
 
 def test_voxel_encoder_receives_gradients_and_evaluation_can_precompute() -> None:
