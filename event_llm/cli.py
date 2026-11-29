@@ -98,6 +98,15 @@ def _build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--seed", type=int, default=42)
     prepare.set_defaults(handler=_prepare_review)
 
+    review = commands.add_parser(
+        "review", help="Review event streams and answers in a local browser"
+    )
+    review.add_argument("--data-root", default=DEFAULT_DATA_ROOT)
+    review.add_argument("--annotations", default=None, help="Defaults to the annotation file under --data-root")
+    review.add_argument("--input", default="data/test_candidates.csv")
+    review.add_argument("--port", type=int, default=8765)
+    review.set_defaults(handler=None)
+
     import_review = commands.add_parser(
         "import-review",
         help="Convert the completed review CSV into the fixed test JSONL",
@@ -178,6 +187,11 @@ def main() -> None:
         from event_llm.evaluate import run_evaluation
 
         run_evaluation(args)
+        return
+    if args.command == "review":
+        from event_llm.review import run_review
+
+        run_review(args)
         return
     args.handler(args)
 

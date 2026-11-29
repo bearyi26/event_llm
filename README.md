@@ -90,6 +90,25 @@ For each retained row, set `keep` to `yes` and set `category` to exactly one of:
 - `action_interpretation`
 - `scene_relationships`
 
+To review a CSV visually, run the local browser interface:
+
+```bash
+event-llm review --data-root "$DATA_ROOT" --input data/test_candidates.csv
+```
+
+Open the printed `http://127.0.0.1:8765/` address. The left side shows an
+animated sequence of 20 ms event slices and an accumulated event image; the
+right side shows the question, reference answer, category, notes, and Yes/No
+buttons. Red and blue represent positive and negative events, not original
+image colors. Event data alone may not verify every detail in an annotation.
+The category and notes are saved to the CSV when Yes or No is clicked. Progress
+persists between sessions. Use `--port` to choose another local port.
+
+The server binds only to localhost but has no user authentication, so other
+users on a shared machine can access it while it is running. Stop it with
+Ctrl+C. Run only one reviewer per CSV at a time. Only open trusted dataset
+files: EventGPT's NumPy format uses pickle.
+
 Set `keep` to `no` for a question that should not be in the test set. The extra
 candidates allow rejections; ensure exactly 100 rows are accepted, then import:
 
@@ -97,9 +116,19 @@ candidates allow rejections; ensure exactly 100 rows are accepted, then import:
 event-llm import-review \
   --data-root "$DATA_ROOT" \
   --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" \
-  --input data/test_review.csv \
+  --input data/test_candidates.csv \
   --output data/test.jsonl
 ```
+
+The provisional `test_candidates.csv` contains exactly 100 entries. If you
+reject any, use **Add 20 replacement candidates** in the reviewer and assign
+their categories before accepting them. Candidates are sampled from available
+event files, so they may reflect an incomplete download; use `--annotations`
+if the annotation JSON is not under the data root. Mark all unused candidates
+as No before importing. If you generated
+`data/test_review.csv` above, pass that path to both commands instead. For the
+desired balance, verify 34 accepted examples in one category and 33 in each
+of the other two; the importer checks category coverage, not these counts.
 
 The importer rejects missing/invalid categories, missing event files,
 duplicate IDs, a final accepted count other than 100, or a test set that does
@@ -221,6 +250,7 @@ Gemini model version.
 ```text
 event-llm validate-data
 event-llm prepare-review
+event-llm review
 event-llm import-review
 event-llm train
 event-llm evaluate
