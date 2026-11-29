@@ -283,8 +283,8 @@ export GEMINI_API_KEY
 ```
 
 The default Gemini endpoint is `https://generativelanguage.googleapis.com/v1beta/openai`
-and the requested model ID is `gemini-4-carbon`. Its availability has not been
-verified; if your Gemini API account uses another model ID, set
+and the requested model ID is `gemini-4-carbon`. Check that your Gemini API
+account has access; if it uses another model ID, set
 `EVENT_LLM_SCORER_MODEL` or pass `--scorer-model`. `OPENAI_BASE_URL` or
 `--scorer-base-url` overrides the endpoint. On the Gemini endpoint,
 `GEMINI_API_KEY` takes precedence over `OPENAI_API_KEY`; for other endpoints,
@@ -295,6 +295,33 @@ scorer model is required.
 Scoring sends questions, reference answers, and predictions to the provider;
 use it only when you are authorized to share that data. API keys are read from
 the environment and should never be committed or shared in chat.
+Each score and the running mean are printed as soon as the provider responds.
+They are also flushed to `scores.jsonl` in the evaluation output directory,
+along with each reason. If scoring fails, completed scores remain in that file,
+but a new evaluation starts scoring again and replaces the file.
+
+### Score saved predictions on another computer
+
+If the training server cannot reach Gemini, copy `predictions.jsonl` and the
+`event_llm` files `__init__.py`, `scoring.py`, and `score_predictions.py` to
+your computer. With Python 3.11 or later, from the directory containing the
+`event_llm` folder and `predictions.jsonl`, run:
+
+```bash
+python -m pip install 'httpx>=0.27'
+python -m event_llm.score_predictions --input predictions.jsonl \
+  --output-dir scoring-results --prompt-api-key
+```
+
+The private prompt uses Gemini's default endpoint; pass `--model` to select
+another available Gemini model. No GPU, dataset, PyTorch, or checkpoint is
+needed. Each score is printed and saved in `scores.jsonl`; once all scoring
+finishes, `scored_predictions.jsonl` and `score_metrics.json` contain the
+individual scores and overall/category averages. The score-only command does
+not modify the input or overwrite previous results. If a request fails,
+partial scores remain; rerun with a different output directory to start again.
+Only transfer predictions where permitted: they contain questions, reference
+answers, and model-generated answers, and scoring sends them to Google.
 
 ## Main commands
 

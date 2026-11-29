@@ -18,6 +18,7 @@ from event_llm.models import (
     NemotronLanguageModel,
 )
 from event_llm.scoring import OpenAICompatibleScorer
+from event_llm.score_predictions import score_predictions
 
 
 def _mean(values: list[float]) -> float | None:
@@ -180,16 +181,7 @@ def run_evaluation(args: Any) -> None:
             timeout_seconds=args.scorer_timeout,
         )
         try:
-            judgments = []
-            for row in predictions:
-                judgment = scorer.score(
-                    row["question"],
-                    row["reference"],
-                    row["prediction"],
-                )
-                row["llm_score"] = judgment["score"]
-                row["llm_reason"] = judgment["reason"]
-                judgments.append(judgment)
+            judgments = score_predictions(predictions, scorer, output_dir / "scores.jsonl")
             with predictions_path.open("w", encoding="utf-8") as predictions_file:
                 for row in predictions:
                     predictions_file.write(json.dumps(row, ensure_ascii=False) + "\n")
