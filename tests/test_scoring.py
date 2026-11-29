@@ -8,7 +8,7 @@ from event_llm.scoring import OpenAICompatibleScorer
 
 @pytest.fixture(autouse=True)
 def clear_scorer_environment(monkeypatch):
-    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "OPENAI_BASE_URL", "EVENT_LLM_SCORER_MODEL"):
+    for name in ("OPENAI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "OPENAI_BASE_URL", "EVENT_LLM_SCORER_MODEL"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -33,6 +33,37 @@ def test_gemini_defaults_and_key_precedence(monkeypatch):
         }
     finally:
         scorer.close()
+
+
+def test_google_key_selects_gemini_and_takes_precedence(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-test-key")
+    scorer = OpenAICompatibleScorer()
+    try:
+        assert scorer.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+        assert scorer.model == "gemini-4-carbon"
+        assert scorer.api_key == "google-test-key"
+    finally:
+        scorer.close()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
+    scorer = OpenAICompatibleScorer()
+    try:
+        assert scorer.api_key == "google-test-key"
+    finally:
+        scorer.close()
+
+    scorer = OpenAICompatibleScorer(api_key="explicit-test-key")
+    try:
+        assert scorer.api_key == "explicit-test-key"
+    finally:
+        scorer.close()
+
+
+def test_google_key_is_not_used_for_other_endpoints(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-test-key")
+    with pytest.raises(ValueError, match="API_KEY"):
+        OpenAICompatibleScorer(model="other-model", base_url="https://example.com/v1")
 
 
 def test_other_endpoint_uses_its_key_and_explicit_model(monkeypatch):

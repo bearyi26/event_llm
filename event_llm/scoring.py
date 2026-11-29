@@ -27,13 +27,20 @@ class OpenAICompatibleScorer:
     ) -> None:
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL")
         if not self.base_url:
-            self.base_url = GEMINI_BASE_URL if os.getenv("GEMINI_API_KEY") else OPENAI_BASE_URL
+            self.base_url = (
+                GEMINI_BASE_URL
+                if os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+                else OPENAI_BASE_URL
+            )
         is_gemini = self.base_url.rstrip("/") == GEMINI_BASE_URL
         self.model = model or os.getenv("EVENT_LLM_SCORER_MODEL")
         if not self.model and is_gemini:
             self.model = GEMINI_SCORER_MODEL
         if is_gemini:
-            self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")
+            self.api_key = (
+                api_key or os.getenv("GOOGLE_API_KEY")
+                or os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")
+            )
         else:
             self.api_key = api_key or os.getenv("OPENAI_API_KEY") or os.getenv("GEMINI_API_KEY")
         if not self.model:
@@ -43,7 +50,7 @@ class OpenAICompatibleScorer:
             )
         if not self.api_key:
             raise ValueError(
-                "Set OPENAI_API_KEY or GEMINI_API_KEY in the environment; "
+                "Set GOOGLE_API_KEY, GEMINI_API_KEY or OPENAI_API_KEY in the environment; "
                 "never place an API key in the dataset or command line"
             )
         self.client = httpx.Client(timeout=timeout_seconds)

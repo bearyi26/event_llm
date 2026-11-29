@@ -273,8 +273,8 @@ To add the proposal's 1-to-5 LLM scoring with Gemini, set the API key without
 putting it in your shell history:
 
 ```bash
-read -rs -p "Gemini API key: " GEMINI_API_KEY; echo
-export GEMINI_API_KEY
+read -rs -p "Gemini API key: " GOOGLE_API_KEY; echo
+export GOOGLE_API_KEY
 .venv/bin/event-llm evaluate \
   --data-root /workspace/eventgpt_snapshot_20261129T210740Z \
   --test-jsonl /workspace/eventgpt_snapshot_20261129T210740Z/test.jsonl \
@@ -287,8 +287,9 @@ and the requested model ID is `gemini-4-carbon`. Check that your Gemini API
 account has access; if it uses another model ID, set
 `EVENT_LLM_SCORER_MODEL` or pass `--scorer-model`. `OPENAI_BASE_URL` or
 `--scorer-base-url` overrides the endpoint. On the Gemini endpoint,
-`GEMINI_API_KEY` takes precedence over `OPENAI_API_KEY`; for other endpoints,
-`OPENAI_API_KEY` takes precedence. If only `OPENAI_API_KEY` is set and no
+`GOOGLE_API_KEY` takes precedence over `GEMINI_API_KEY`, which takes precedence
+over `OPENAI_API_KEY`; for other endpoints, `OPENAI_API_KEY` takes precedence
+and `GOOGLE_API_KEY` is not used. If only `OPENAI_API_KEY` is set and no
 endpoint is specified, the default remains OpenAI's endpoint and an explicit
 scorer model is required.
 
@@ -310,10 +311,12 @@ your computer. With Python 3.11 or later, from the directory containing the
 ```bash
 python -m pip install 'httpx>=0.27'
 python -m event_llm.score_predictions --input predictions.jsonl \
-  --output-dir scoring-results --prompt-api-key
+  --output-dir scoring-results
 ```
 
-The private prompt uses Gemini's default endpoint; pass `--model` to select
+Export `GOOGLE_API_KEY` in your shell first, or add `--prompt-api-key` to enter
+the key privately. A Google key selects Gemini's default endpoint unless
+`OPENAI_BASE_URL` or `--base-url` overrides it. Pass `--model` to select
 another available Gemini model. No GPU, dataset, PyTorch, or checkpoint is
 needed. Each score is printed and saved in `scores.jsonl`; once all scoring
 finishes, `scored_predictions.jsonl` and `score_metrics.json` contain the
