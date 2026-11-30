@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from event_llm.baselines import build_adapter, build_extractor
+from event_llm.baselines import build_adapter, build_extractor, load_finetuned_f3
 from event_llm.data import (
     event_class_id,
     load_eventgpt_examples,
@@ -73,8 +73,9 @@ def run(args: argparse.Namespace) -> None:
         raise FileExistsError(f"{output} already exists; choose a different --output-dir")
     device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     extractor = build_extractor(config, device)
+    load_finetuned_f3(extractor, config, checkpoint)
     cache = FeatureCache(extractor, Path(validation_root) if validation_root else root,
-                         Path(args.cache_dir), enabled=True)
+                         Path(args.cache_dir), enabled=not config.get("f3_finetuned", False))
     lm = NemotronLanguageModel(config["lm_model"], device)
     adapter = build_adapter(config).to(device)
     state = torch.load(checkpoint / "adapter.pt", map_location=device, weights_only=True)

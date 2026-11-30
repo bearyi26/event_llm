@@ -6,7 +6,8 @@ import numpy as np
 from types import SimpleNamespace
 from transformers.tokenization_utils_base import BatchEncoding
 
-from event_llm.baselines import CLIPAdapter, VoxelAdapter
+from event_llm import baselines
+from event_llm.baselines import CLIPAdapter, VoxelAdapter, load_finetuned_f3
 from event_llm.models import EventAdapter, F3FeatureExtractor, FeatureCache, GroundedEventAdapter, NemotronLanguageModel
 from event_llm.data import Example
 
@@ -103,6 +104,7 @@ def test_f3_aspect_and_polarity_features_preserve_orientation(tmp_path) -> None:
     extractor.device = torch.device("cpu")
     extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 2, 4
     extractor.preserve_aspect_ratio, extractor.polarity_features = True, True
+    extractor.reverse_time = False
     features, mask = extractor.extract(event_file)
     assert mask.tolist() == [True, False]
     assert features.shape == (2, 4, 4, 4)
@@ -118,18 +120,96 @@ def test_f3_aspect_and_polarity_features_preserve_orientation(tmp_path) -> None:
     assert torch.equal(features[..., 3], flipped[..., 2])
 
 
+def test_f3_reverse_time_reaches_model(tmp_path) -> None:
+    class Model:
+        def __call__(self, points, counts):
+            self.points = points.clone()
+            return torch.ones(1, 2, 2, 1)
+
+    event_file = tmp_path / "event.npy"
+    np.save(event_file, {
+        "x": np.array([0, 1]), "y": np.array([0, 1]),
+        "t": np.array([0, 19_999]), "p": np.array([0, 1]),
+    })
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.model = Model()
+    extractor.device = torch.device("cpu")
+    extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 1, 2
+    extractor.preserve_aspect_ratio, extractor.polarity_features = False, False
+    extractor.reverse_time = True
+    extractor.extract(event_file)
+    assert extractor.model.points[:, 2].tolist() == pytest.approx([1.0, 0.0])
+
+
+def test_f3_checkpoint_config_restores_time_convention(monkeypatch) -> None:
+    def fake_extractor(*args, **kwargs):
+        return kwargs["reverse_time"]
+
+    monkeypatch.setattr(baselines, "F3FeatureExtractor", fake_extractor)
+    config = {"backend": "f3", "f3_model": "f3", "window_ms": 20, "max_windows": 5, "pool_size": 8}
+    assert baselines.build_extractor(config, torch.device("cpu")) is False
+    assert baselines.build_extractor({**config, "f3_reverse_time": True}, torch.device("cpu")) is True
+
+
 def test_f3_feature_cache_separates_preprocessing_options(tmp_path) -> None:
     file = tmp_path / "event.npy"
     file.touch()
     example = Example("id", "event.npy", "q", "a")
     base = dict(model_name="f3", window_ms=20, max_windows=5, pool_size=8)
     paths = [
-        FeatureCache(SimpleNamespace(**base, preserve_aspect_ratio=a, polarity_features=p), tmp_path, tmp_path)
+        FeatureCache(SimpleNamespace(**base, preserve_aspect_ratio=a, polarity_features=p, reverse_time=r), tmp_path, tmp_path)
         ._cache_path(example, file)
-        for a, p in ((False, False), (True, False), (False, True), (True, True))
+        for a, p, r in (
+            (False, False, False), (True, False, False),
+            (False, True, False), (True, True, False), (False, False, True),
+        )
     ]
-    assert len(set(paths)) == 4
+    assert len(set(paths)) == 5
     assert paths[0] == FeatureCache(SimpleNamespace(**base), tmp_path, tmp_path)._cache_path(example, file)
+
+
+def test_trainable_f3_features_preserve_gradients_and_cannot_be_cached(tmp_path) -> None:
+    class Model(torch.nn.Module):
+        w, h = 2, 2
+
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(2.0))
+
+        def forward(self, points, counts):
+            return None, self.scale * torch.ones(1, 2, 2, 1)
+
+    event_file = tmp_path / "event.npy"
+    np.save(event_file, {
+        "x": np.array([0, 1]), "y": np.array([0, 1]),
+        "t": np.array([0, 1000]), "p": np.array([0, 1]),
+    })
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.model = Model()
+    extractor.device = torch.device("cpu")
+    extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 2, 2
+    extractor.preserve_aspect_ratio, extractor.polarity_features = False, False
+    extractor.reverse_time = False
+    extractor.trainable = True
+    features, mask = extractor.extract(event_file)
+    assert mask.tolist() == [True, False]
+    features.sum().backward()
+    assert extractor.model.scale.grad.item() == pytest.approx(4.0)
+    with pytest.raises(ValueError, match="caching"):
+        FeatureCache(extractor, tmp_path, tmp_path, enabled=True)
+
+
+def test_finetuned_f3_checkpoint_restores_weights_and_requires_file(tmp_path) -> None:
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.device = torch.device("cpu")
+    extractor.model = torch.nn.Linear(1, 1)
+    expected = {"weight": torch.tensor([[2.0]]), "bias": torch.tensor([3.0])}
+    torch.save(expected, tmp_path / "f3.pt")
+    load_finetuned_f3(extractor, {"f3_finetuned": True}, tmp_path)
+    assert torch.equal(extractor.model.weight, expected["weight"])
+    assert torch.equal(extractor.model.bias, expected["bias"])
+    with pytest.raises(FileNotFoundError):
+        load_finetuned_f3(extractor, {"f3_finetuned": True}, tmp_path / "missing")
 
 
 def test_prompt_accepts_transformers_batch_encoding() -> None:

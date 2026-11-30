@@ -133,6 +133,7 @@ def make_event_windows(
     event_data: dict[str, np.ndarray],
     window_ms: int = 20,
     max_windows: int = 5,
+    f3_reverse_time: bool = False,
 ) -> list[EventWindow]:
     if window_ms <= 0 or max_windows <= 0:
         raise ValueError("window_ms and max_windows must be positive")
@@ -161,11 +162,16 @@ def make_event_windows(
             windows.append(EventWindow(np.empty((0, 4), dtype=np.float32), False))
             continue
 
+        window_times = times[selected]
+        if f3_reverse_time:
+            normalized_time = np.floor((start + window_us - window_times) / 1000) / window_ms
+        else:
+            normalized_time = (window_times - start).astype(np.float32) / window_us
         points = np.column_stack(
             (
                 event_data["x"][selected].astype(np.float32) / width,
                 event_data["y"][selected].astype(np.float32) / height,
-                (times[selected] - start).astype(np.float32) / window_us,
+                normalized_time.astype(np.float32),
                 event_data["p"][selected].astype(np.float32),
             )
         )

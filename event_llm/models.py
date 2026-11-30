@@ -11,6 +11,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from event_llm.data import Example, load_event_stream, make_event_windows, resolve_event_path
 
@@ -38,6 +39,7 @@ class F3FeatureExtractor:
         pool_size: int = 8,
         preserve_aspect_ratio: bool = False,
         polarity_features: bool = False,
+        reverse_time: bool = False,
     ) -> None:
         self.device = device
         self.model_name = model_name
@@ -46,6 +48,8 @@ class F3FeatureExtractor:
         self.pool_size = pool_size
         self.preserve_aspect_ratio = preserve_aspect_ratio
         self.polarity_features = polarity_features
+        self.reverse_time = reverse_time
+        self.trainable = False
         # F3 creates unregistered tensors on the current CUDA device at initialization.
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
             model = torch.hub.load(
@@ -67,17 +71,41 @@ class F3FeatureExtractor:
         for parameter in self.model.parameters():
             parameter.requires_grad_(False)
 
+    def enable_training(self) -> None:
+        self.trainable = True
+        self.model.requires_grad_(True)
+        # The future-event prediction head is not used when returning features.
+        self.model.pred.requires_grad_(False)
+        if hasattr(self.model, "decoder"):
+            self.model.decoder.requires_grad_(False)
+
+    def _pooled_features(self, points: torch.Tensor, event_counts: torch.Tensor) -> torch.Tensor:
+        features = self.model(points, event_counts)
+        if isinstance(features, (tuple, list)):
+            features = features[-1]
+        if not isinstance(features, torch.Tensor) or features.ndim != 4:
+            raise RuntimeError(
+                "F3 must return a rank-4 feature tensor when return_feat=True; "
+                f"received {type(features).__name__}"
+            )
+        spatial = features.permute(0, 3, 1, 2).float()
+        return F.adaptive_avg_pool2d(
+            spatial, (self.pool_size, self.pool_size)
+        )[0].permute(1, 2, 0)
+
     def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
         event_data = load_event_stream(event_file)
         windows = make_event_windows(
             event_data,
             window_ms=self.window_ms,
             max_windows=self.max_windows,
+            f3_reverse_time=self.reverse_time,
         )
         feature_rows: list[torch.Tensor | None] = [None] * self.max_windows
         feature_dim: int | None = None
 
-        with torch.inference_mode():
+        trainable = getattr(self, "trainable", False)
+        with nullcontext() if trainable else torch.inference_mode():
             for index, window in enumerate(windows):
                 if not window.has_events:
                     continue
@@ -94,22 +122,10 @@ class F3FeatureExtractor:
                     dtype=torch.long,
                     device=self.device,
                 )
-                features = self.model(points, event_counts)
-                if isinstance(features, (tuple, list)):
-                    features = features[-1]
-                if not isinstance(features, torch.Tensor) or features.ndim != 4:
-                    raise RuntimeError(
-                        "F3 must return a rank-4 feature tensor when return_feat=True; "
-                        f"received {type(features).__name__}"
-                    )
-
-                # F3 returns (batch, width, height, channels); adaptive pooling
-                # only depends on the two spatial axes, so preserve that order.
-                spatial = features.permute(0, 3, 1, 2).float()
-                pooled = F.adaptive_avg_pool2d(
-                    spatial,
-                    (self.pool_size, self.pool_size),
-                )[0].permute(1, 2, 0)
+                if trainable and torch.is_grad_enabled():
+                    pooled = checkpoint(self._pooled_features, points, event_counts, use_reentrant=False)
+                else:
+                    pooled = self._pooled_features(points, event_counts)
                 if self.polarity_features:
                     x = np.minimum((points_array[:, 0] * self.pool_size).astype(np.int64), self.pool_size - 1)
                     y = np.minimum((points_array[:, 1] * self.pool_size).astype(np.int64), self.pool_size - 1)
@@ -121,24 +137,19 @@ class F3FeatureExtractor:
                     polarity_grid = torch.from_numpy(counts).to(device=pooled.device, dtype=pooled.dtype)
                     pooled = torch.cat((pooled, polarity_grid), dim=-1)
                 feature_dim = pooled.shape[-1]
-                feature_rows[index] = pooled.cpu().to(torch.float16)
+                feature_rows[index] = pooled.to(torch.float16) if trainable else pooled.cpu().to(torch.float16)
 
         if feature_dim is None:
             raise RuntimeError(f"No non-empty event windows found in {event_file}")
-        features = torch.zeros(
-            self.max_windows,
-            self.pool_size,
-            self.pool_size,
-            feature_dim,
-            dtype=torch.float16,
+        valid_row = next(row for row in feature_rows if row is not None)
+        if any(row is not None and row.shape[-1] != feature_dim for row in feature_rows):
+            raise RuntimeError("F3 returned inconsistent feature dimensions")
+        features = torch.stack([
+            row if row is not None else torch.zeros_like(valid_row) for row in feature_rows
+        ])
+        window_mask = torch.tensor(
+            [row is not None for row in feature_rows], dtype=torch.bool, device=features.device
         )
-        window_mask = torch.zeros(self.max_windows, dtype=torch.bool)
-        for index, row in enumerate(feature_rows):
-            if row is not None:
-                if row.shape[-1] != feature_dim:
-                    raise RuntimeError("F3 returned inconsistent feature dimensions")
-                features[index] = row
-                window_mask[index] = True
         return features, window_mask
 
 
@@ -154,6 +165,8 @@ class FeatureCache:
         self.data_root = data_root
         self.cache_dir = cache_dir
         self.enabled = enabled
+        if enabled and getattr(extractor, "trainable", False):
+            raise ValueError("Feature caching cannot be used while F3 is trainable")
 
     def _cache_path(self, example: Example, event_file: Path) -> Path:
         stat = event_file.stat()
@@ -171,6 +184,8 @@ class FeatureCache:
             identity.append("preserve-aspect-ratio-v1")
         if getattr(self.extractor, "polarity_features", False):
             identity.append("polarity-counts-v1")
+        if getattr(self.extractor, "reverse_time", False):
+            identity.append("f3-reverse-time-1ms-v1")
         cache_identity = "|".join(identity)
         digest = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()
         return self.cache_dir / f"{digest}.pt"

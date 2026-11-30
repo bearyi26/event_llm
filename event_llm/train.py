@@ -24,9 +24,10 @@ from event_llm.data import (
     read_reviewed_examples,
     select_train_validation_examples,
 )
-from event_llm.baselines import build_adapter, build_extractor
+from event_llm.baselines import build_adapter, build_extractor, load_finetuned_f3
 from event_llm.models import (
     FeatureCache,
+    F3FeatureExtractor,
     GroundedEventAdapter,
     NemotronLanguageModel,
 )
@@ -46,11 +47,16 @@ def _save_checkpoint(
     config: dict[str, Any],
     epoch: int,
     validation_loss: float | None,
+    f3_model: torch.nn.Module | None = None,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     state_tmp = output_dir / "adapter.pt.tmp"
     torch.save(adapter.state_dict(), state_tmp)
     state_tmp.replace(output_dir / "adapter.pt")
+    if f3_model is not None:
+        f3_tmp = output_dir / "f3.pt.tmp"
+        torch.save(f3_model.state_dict(), f3_tmp)
+        f3_tmp.replace(output_dir / "f3.pt")
     config_payload = {
         **config,
         "epoch": epoch,
@@ -279,12 +285,18 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("Grounding loss requires autoregressive mode and micro-batch-size at least 2")
     if args.adapter_variant != "standard" and args.backend != "f3":
         raise ValueError("The grounded adapter variant requires the F3 backend")
-    if args.backend != "f3" and (args.f3_preserve_aspect_ratio or args.f3_polarity_features):
+    if args.backend != "f3" and (
+        args.f3_preserve_aspect_ratio or args.f3_polarity_features or args.f3_reverse_time
+    ):
         raise ValueError("F3 preprocessing options require the F3 backend")
     if args.resize_spatial_embeddings and (args.backend != "f3" or not args.init_checkpoint):
         raise ValueError("Spatial embedding resizing requires an initial F3 checkpoint")
     if args.event_class_loss_weight and (args.adapter_variant != "grounded" or args.mode != "autoregressive"):
         raise ValueError("Event class loss requires the grounded adapter in autoregressive mode")
+    if args.finetune_f3 and (args.backend != "f3" or args.mode != "autoregressive"):
+        raise ValueError("F3 fine-tuning requires the F3 backend and autoregressive mode")
+    if not math.isfinite(args.f3_learning_rate) or args.f3_learning_rate <= 0:
+        raise ValueError("F3 learning rate must be finite and positive")
     _set_seed(args.seed)
     data_root = Path(args.data_root)
     annotation_file = Path(args.annotations)
@@ -340,13 +352,28 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "pool_size": args.pool_size,
         "f3_preserve_aspect_ratio": args.f3_preserve_aspect_ratio,
         "f3_polarity_features": args.f3_polarity_features,
+        "f3_reverse_time": args.f3_reverse_time,
     }
     extractor = build_extractor(extractor_config, device)
+    source_config = {}
+    if args.init_checkpoint:
+        source_config = json.loads(
+            (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
+        )
+        load_finetuned_f3(extractor, source_config, Path(args.init_checkpoint))
+    f3_finetuned = args.finetune_f3 or source_config.get("f3_finetuned", False)
+    if args.finetune_f3:
+        if not isinstance(extractor, F3FeatureExtractor):
+            raise ValueError("F3 fine-tuning requires an F3 extractor")
+        extractor.enable_training()
+        if rank == 0:
+            print("F3 fine-tuning enabled; feature caching is disabled.", flush=True)
+    cache_enabled = not args.no_feature_cache and not f3_finetuned
     feature_cache = FeatureCache(
         extractor,
         data_root,
         Path(args.cache_dir),
-        enabled=not args.no_feature_cache,
+        enabled=cache_enabled,
     )
     validation_cache = feature_cache
     if args.validation_data_root:
@@ -354,17 +381,15 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             extractor,
             Path(args.validation_data_root),
             Path(args.cache_dir),
-            enabled=not args.no_feature_cache,
+            enabled=cache_enabled,
         )
     language_model = NemotronLanguageModel(args.lm_model, device=device)
 
-    first_features, _ = feature_cache.get(train_examples[0])
+    with torch.no_grad():
+        first_features, _ = feature_cache.get(train_examples[0])
     if args.event_class_loss_weight:
         event_class_names = sorted({event_class_id(example.event_data) for example in train_examples} - {""})
     elif args.init_checkpoint:
-        source_config = json.loads(
-            (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
-        )
         event_class_names = source_config.get("event_class_names", [])
     else:
         event_class_names = []
@@ -401,10 +426,16 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             Path(args.init_checkpoint),
             hashlib.sha256(test_file.read_bytes()).hexdigest(),
         )
+    f3_model = extractor.model if f3_finetuned and isinstance(extractor, F3FeatureExtractor) else None
+    f3_parameters = [p for p in f3_model.parameters() if p.requires_grad] if args.finetune_f3 else []
+    trainable_parameters = list(adapter.parameters()) + f3_parameters
     if world_size > 1:
-        for parameter in adapter.parameters():
+        for parameter in trainable_parameters:
             dist.broadcast(parameter.data, src=0)
-    optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.learning_rate)
+    parameter_groups = [{"params": list(adapter.parameters()), "lr": args.learning_rate}]
+    if f3_parameters:
+        parameter_groups.append({"params": f3_parameters, "lr": args.f3_learning_rate})
+    optimizer = torch.optim.AdamW(parameter_groups)
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_file = output_dir / "train_metrics.jsonl"
     progress_file = output_dir / "progress.jsonl"
@@ -422,6 +453,9 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "micro_batch_size": args.micro_batch_size,
         "learning_rate": args.learning_rate,
+        "finetune_f3": args.finetune_f3,
+        "f3_finetuned": f3_finetuned,
+        "f3_learning_rate": args.f3_learning_rate if args.finetune_f3 else None,
         "grounding_loss_weight": args.grounding_loss_weight,
         "grounding_margin": args.grounding_margin,
         "event_class_loss_weight": args.event_class_loss_weight,
@@ -467,7 +501,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                     train_losses.extend([float(loss.detach().item())] * len(batch))
                 if world_size > 1:
                     gradients = []
-                    for parameter in adapter.parameters():
+                    for parameter in trainable_parameters:
                         if parameter.grad is None:
                             parameter.grad = torch.zeros_like(parameter)
                         gradients.append(parameter.grad)
@@ -478,7 +512,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         size = gradient.numel()
                         gradient.copy_(flattened[offset : offset + size].view_as(gradient))
                         offset += size
-                torch.nn.utils.clip_grad_norm_(adapter.parameters(), args.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(trainable_parameters, args.max_grad_norm)
                 optimizer.step()
                 completed = group_start + len(group)
                 step = group_start // args.gradient_accumulation_steps + 1
@@ -549,6 +583,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                     model_config,
                     epoch,
                     validation_loss,
+                    f3_model,
                 )
 
     if rank == 0:

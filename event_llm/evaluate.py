@@ -10,7 +10,7 @@ from typing import Any
 import torch
 
 from event_llm.data import CATEGORIES, read_reviewed_examples, resolve_event_path
-from event_llm.baselines import VoxelAdapter, build_adapter, build_extractor
+from event_llm.baselines import VoxelAdapter, build_adapter, build_extractor, load_finetuned_f3
 from event_llm.models import (
     DEFAULT_F3_MODEL,
     DEFAULT_LM_MODEL,
@@ -56,6 +56,9 @@ def run_evaluation(args: Any) -> None:
     )
     config.setdefault("f3_model", DEFAULT_F3_MODEL)
     extractor = build_extractor(config, device)
+    load_finetuned_f3(extractor, config, checkpoint_dir)
+    if config.get("f3_finetuned", False) and args.use_feature_cache:
+        raise ValueError("Feature caching is not supported for fine-tuned F3 checkpoints")
     feature_cache = FeatureCache(
         extractor,
         data_root,

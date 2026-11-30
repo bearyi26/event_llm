@@ -149,7 +149,7 @@ event-llm train \
 
 The default split is by event file: test event streams are excluded from both
 training and validation, and validation event files are disjoint from training
-event files. Only the adapter is optimized; F3 and Nemotron remain frozen.
+event files. By default only the adapter is optimized; F3 and Nemotron remain frozen.
 With a fixed seed and dataset availability, training-size subsets are nested
 and validation examples stay fixed across training limits. Wait for the dataset
 download to finish before making final comparisons.
@@ -157,6 +157,17 @@ F3 features are cached under `cache/f3` for reuse across epochs and
 training-size experiments. To bypass that cache, pass `--no-feature-cache`.
 Use smaller `--train-limit` and `--validation-limit` values for a smoke run
 while the full dataset is downloading.
+
+For an experimental joint F3 and adapter continuation, add
+`--finetune-f3 --f3-learning-rate 1e-6 --init-checkpoint RUN_DIR` and choose a
+new output directory. Nemotron stays frozen; the F3 future-event prediction
+head is not used by the answer loss. F3 features are recomputed instead of
+cached, and activation checkpointing reduces memory at the cost of extra
+compute. Checkpoints include both `adapter.pt` and `f3.pt`, which must be
+kept with `config.json` for evaluation. Feature caching is disabled for these
+checkpoints, including validation and later training from them. Warm starts
+load weights, not optimizer state. This is a separate experiment from the
+proposal's frozen-F3 baseline and does not guarantee better predictions.
 
 To train on newly downloaded data while retaining validation examples from a
 frozen snapshot, pass `--data-root` for the expanded dataset and
@@ -166,8 +177,14 @@ Training excludes the selected validation and test event files. Keep the
 snapshot unchanged and compare the checkpoint's `validation_ids_sha256` when
 comparing runs; `validate_grounding` also verifies that hash.
 
-Two optional F3 input changes can be tested independently:
+Optional F3 input changes can be tested independently:
 
+- `--f3-reverse-time` encodes event age from each fixed window end in 1 ms
+  bins, normalized by the window duration, matching the time-coordinate
+  convention of the upstream F3 loader. A partial final window still uses the
+  configured fixed window endpoint (20 ms by default). Event selection and
+  spatial normalization are not otherwise changed, so this is not a full
+  reproduction of the upstream loader.
 - `--f3-preserve-aspect-ratio` centers events in the F3 field without stretching
   their inferred spatial aspect ratio. The input dimensions are inferred from
   the maximum event coordinates, so sparse streams may not reveal the true
@@ -176,7 +193,9 @@ Two optional F3 input changes can be tested independently:
   pooled F3 features. The frozen F3 checkpoint itself remains polarity-blind;
   the extra maps give the adapter direct access to coarse polarity information.
 
-Both options are off by default and use separate feature-cache entries.
+These options are off by default, stored in checkpoint configuration, and use
+separate feature-cache entries. Existing checkpoints retain their original
+forward-time behavior.
 They change the input distribution, so they require adapter training and do
 not guarantee better answers. An existing compatible adapter can be warm-started
 with the polarity option: its two new input weights start at zero. A larger
@@ -386,6 +405,14 @@ but a new evaluation starts scoring again and replaces the file.
 The scorer accepts JSON responses with or without a Markdown code fence.
 
 ### Score saved predictions on another computer
+
+For the four-file validation comparison bundle, run
+`bash score_validation_bundle.sh` from the extracted bundle. It requires
+`GOOGLE_API_KEY` and writes each candidate's scores to a separate directory.
+It makes 512 API requests, which may incur charges and send the validation
+questions, reference answers, and predictions to Google. If scoring stops,
+the scorer does not resume automatically; use a new output directory when
+rerunning and retain any partial results.
 
 If the training server cannot reach Gemini, copy `predictions.jsonl` and the
 `event_llm` files `__init__.py`, `scoring.py`, and `score_predictions.py` to

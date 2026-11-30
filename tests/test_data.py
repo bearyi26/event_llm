@@ -71,6 +71,22 @@ def test_loads_eventgpt_records_and_normalizes_event_windows(tmp_path: Path) -> 
     assert windows[1].points[0, 3] == 0
 
 
+def test_f3_reverse_time_bins_and_fixed_window_boundaries() -> None:
+    times = np.array([100_000, 100_001, 100_999, 101_000, 119_000, 119_999, 120_000, 125_000])
+    data = {
+        "x": np.zeros(len(times)), "y": np.zeros(len(times)),
+        "t": times, "p": np.zeros(len(times)),
+    }
+    windows = make_event_windows(data, window_ms=20, max_windows=3, f3_reverse_time=True)
+    assert [window.has_events for window in windows] == [True, True, False]
+    assert windows[0].points[:, 2] == pytest.approx([1, 0.95, 0.95, 0.95, 0.05, 0])
+    assert windows[1].points[:, 2] == pytest.approx([1, 0.75])
+    forward = make_event_windows(data, window_ms=20, max_windows=3)
+    assert forward[0].points[:, 2] == pytest.approx(
+        [0, 1 / 20_000, 999 / 20_000, 0.05, 0.95, 19_999 / 20_000]
+    )
+
+
 def test_event_paths_cannot_escape_dataset_root(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="safe relative path"):
         resolve_event_path(tmp_path, "../outside.npy")

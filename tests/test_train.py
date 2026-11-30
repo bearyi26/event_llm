@@ -98,6 +98,56 @@ def test_training_logs_batched_and_uneven_progress(tmp_path: Path, monkeypatch) 
         assert torch.allclose(single_state[key], distributed_state[key], atol=1e-6)
 
 
+def test_joint_training_updates_and_saves_f3(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+
+    class Extractor:
+        def __init__(self):
+            self.model = torch.nn.Linear(1, 1, bias=False)
+            self.model.weight.data.fill_(1)
+            self.trainable = False
+
+        def enable_training(self):
+            self.trainable = True
+
+    class TrainCache:
+        def __init__(self, extractor, *args, enabled, **kwargs):
+            assert not enabled
+            self.extractor = extractor
+
+        def get(self, example):
+            return self.extractor.model(torch.tensor([float(example.id) + 1])), torch.tensor([True])
+
+    monkeypatch.setattr(train, "F3FeatureExtractor", Extractor)
+    monkeypatch.setattr(train, "build_extractor", lambda *args: Extractor())
+    monkeypatch.setattr(train, "FeatureCache", TrainCache)
+    args = _args(tmp_path, "joint")
+    args.finetune_f3 = True
+    args.f3_learning_rate = 0.1
+    train.run_training(args)
+
+    checkpoint = tmp_path / "joint"
+    assert json.loads((checkpoint / "config.json").read_text())["f3_finetuned"] is True
+    state = torch.load(checkpoint / "f3.pt", weights_only=True)
+    assert not torch.equal(state["weight"], torch.ones(1, 1))
+
+
+def test_reverse_time_is_stored_in_checkpoint_config(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    seen = []
+    monkeypatch.setattr(train, "build_extractor", lambda config, device: seen.append(config.copy()))
+    args = _args(tmp_path, "reverse-time")
+    args.f3_reverse_time = True
+    train.run_training(args)
+    config = json.loads((tmp_path / "reverse-time" / "config.json").read_text())
+    assert seen[0]["f3_reverse_time"] is True
+    assert config["f3_reverse_time"] is True
+
+
 def test_grounding_loss_compares_same_text_with_other_event() -> None:
     examples = [
         Example("0", "a.npy", "q0", "a0"),

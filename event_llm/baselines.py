@@ -164,6 +164,7 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
             device, config["f3_model"], window_ms, max_windows, pool_size,
             preserve_aspect_ratio=config.get("f3_preserve_aspect_ratio", False),
             polarity_features=config.get("f3_polarity_features", False),
+            reverse_time=config.get("f3_reverse_time", False),
         )
     if backend == "voxel":
         return VoxelFeatureExtractor(window_ms, max_windows, pool_size)
@@ -172,6 +173,17 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
             device, config["clip_model"], window_ms, max_windows, pool_size
         )
     raise ValueError(f"Unknown event encoder: {backend!r}")
+
+
+def load_finetuned_f3(
+    extractor: FeatureExtractor, config: dict[str, Any], checkpoint: Path
+) -> None:
+    if not config.get("f3_finetuned", False):
+        return
+    if not isinstance(extractor, F3FeatureExtractor):
+        raise ValueError("A fine-tuned F3 checkpoint requires the F3 backend")
+    state = torch.load(checkpoint / "f3.pt", map_location=extractor.device, weights_only=True)
+    extractor.model.load_state_dict(state, strict=True)
 
 
 def build_adapter(config: dict[str, Any]) -> nn.Module:

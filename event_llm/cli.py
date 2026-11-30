@@ -75,7 +75,7 @@ def _import_review(args: argparse.Namespace) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="event-llm",
-        description="Train and evaluate the frozen-F3/frozen-Nemotron event-language adapter.",
+        description="Train and evaluate an F3-to-Nemotron event-language adapter.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -150,8 +150,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Use all torchrun ranks for data-parallel training",
     )
     train.add_argument("--f3-model", default="1280x720x20_patchff_ds1_small")
+    train.add_argument("--finetune-f3", action="store_true", help="Jointly train F3 and the adapter")
+    train.add_argument("--f3-learning-rate", type=float, default=1e-6)
     train.add_argument("--f3-preserve-aspect-ratio", action="store_true")
     train.add_argument("--f3-polarity-features", action="store_true")
+    train.add_argument(
+        "--f3-reverse-time", action="store_true",
+        help="Encode F3 timestamps as 1 ms-binned age from each fixed window end",
+    )
     train.add_argument("--lm-model", default="nvidia/Nemotron-Labs-Diffusion-3B")
     train.add_argument("--window-ms", type=int, default=20)
     train.add_argument("--max-windows", type=int, default=5)
