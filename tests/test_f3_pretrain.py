@@ -1,0 +1,223 @@
+import hashlib
+import json
+import copy
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+from event_llm import f3_pretrain
+from event_llm.baselines import load_finetuned_f3
+from event_llm.cli import _build_parser
+from event_llm.data import Example
+from event_llm.f3_pretrain import (
+    F3PredictionBatch, UnusablePair, make_prediction_pair, prediction_target, voxel_focal_loss,
+)
+from event_llm.models import F3FeatureExtractor, FeatureCache
+
+
+def _events():
+    return {
+        "x": np.array([0, 1, 1, 0, 1, 0, 1]),
+        "y": np.array([0, 1, 1, 0, 1, 0, 1]),
+        "t": np.array([100_000, 100_001, 119_999, 120_000, 120_999, 139_999, 140_000]),
+        "p": np.array([0, 1, 0, 1, 0, 1, 0]),
+    }
+
+
+class TinyF3(torch.nn.Module):
+    w, h, T, feature_size = 4, 3, 20, 2
+    variable_mode, use_upsampling, use_decoder_block = True, False, False
+    run_downsampled = None
+
+    def __init__(self):
+        super().__init__()
+        self.multi_hash_encoder = torch.nn.Linear(4, 2, bias=False)
+        self.downsample_layers = torch.nn.ModuleList([torch.nn.Identity()])
+        self.stages = torch.nn.ModuleList([
+            torch.nn.Sequential(torch.nn.Conv2d(2, 2, 3, padding=1), torch.nn.GELU()),
+        ])
+        self.pred = torch.nn.Conv2d(2, 20, 1)
+
+    def unpatchify(self, values):
+        return values.permute(0, 2, 3, 1)
+
+    def forward(self, points, counts):
+        assert counts.numel() == 1
+        encoded = self.multi_hash_encoder(points[None])[0]
+        x = (points[:, 0] * self.w).round().long().clamp(0, self.w - 1)
+        y = (points[:, 1] * self.h).round().long().clamp(0, self.h - 1)
+        field = encoded.new_zeros(self.w, self.h, 2)
+        field.index_put_((x, y), encoded, accumulate=True)
+        spatial = self.stages[0](field.permute(2, 0, 1)[None])
+        return self.unpatchify(self.pred(spatial)), spatial.permute(0, 2, 3, 1)
+
+
+@pytest.mark.parametrize("counts", [[3, 2], [3, 2, 1]])
+def test_real_batch_matches_sequential_outputs_and_gradients_without_cross_sample_events(counts):
+    torch.manual_seed(7)
+    original = TinyF3()
+    batched = copy.deepcopy(original)
+    points = torch.rand(sum(counts), 4)
+    points[0, :2] = 1.0
+    points[1, :2] = 1.0
+    expected = []
+    start = 0
+    for count in counts:
+        expected.append(original(points[start:start + count], torch.tensor([count])))
+        start += count
+    expected_logits = torch.cat([result[0] for result in expected])
+    expected_features = torch.cat([result[1] for result in expected])
+    logits, features = F3PredictionBatch(batched)(points, torch.tensor(counts))
+    torch.testing.assert_close(logits, expected_logits)
+    torch.testing.assert_close(features, expected_features)
+    (logits.square().mean() + features.square().mean()).backward()
+    (expected_logits.square().mean() + expected_features.square().mean()).backward()
+    for left, right in zip(original.parameters(), batched.parameters()):
+        torch.testing.assert_close(left.grad, right.grad, rtol=2e-5, atol=1e-7)
+
+
+def test_prediction_pair_has_disjoint_time_intervals_and_centered_coordinates():
+    pair = make_prediction_pair(_events(), 6, 4, sensor_size=(2, 2))
+    np.testing.assert_array_equal(pair.context[:, 2], np.array([1, 0.95, 0], np.float32))
+    np.testing.assert_array_equal(pair.future[:, 2], [0, 0, 19])
+    assert pair.context.shape == (3, 4)
+    assert pair.rectangle == (2, 1, 2, 2)
+    assert pair.context[0, :2] == pytest.approx([2 / 6, 1 / 4])
+    target, valid = prediction_target(pair, 6, 4, torch.device("cpu"))
+    assert target.shape == (1, 6, 4, 20)
+    assert target.sum() == 3
+    assert target[0, 2, 1, 0] == 1
+    assert target[0, 3, 2, 0] == 1
+    assert target[0, 2, 1, 19] == 1
+    assert valid.sum() == 4
+    assert not valid[0, 0, 0]
+
+
+def test_prediction_pair_uses_fixed_sensor_geometry_for_sparse_events():
+    pair = make_prediction_pair(_events(), 1280, 720)
+    assert pair.rectangle == (320, 120, 640, 480)
+    assert pair.context[0, :2] == pytest.approx([320 / 1280, 120 / 720])
+    events = _events()
+    events["x"][0] = 640
+    with pytest.raises(ValueError, match="outside 640x480"):
+        make_prediction_pair(events, 1280, 720)
+
+
+def test_prediction_pair_rejects_short_clips_and_empty_future():
+    events = _events()
+    events["t"] = np.arange(7)
+    with pytest.raises(UnusablePair, match="shorter"):
+        make_prediction_pair(events, 6, 4)
+    events["t"] = np.array([0, 1, 2, 3, 4, 5, 50_000])
+    with pytest.raises(UnusablePair, match="empty"):
+        make_prediction_pair(events, 6, 4)
+    with pytest.raises(ValueError, match="exceed"):
+        make_prediction_pair(_events(), 1, 1, sensor_size=(2, 2))
+
+
+def test_duplicate_future_events_are_occupancy_not_counts_and_context_cap_is_deterministic():
+    events = _events()
+    events["x"][4], events["y"][4] = events["x"][3], events["y"][3]
+    pair = make_prediction_pair(events, 6, 4, max_context_events=2, sensor_size=(2, 2))
+    assert pair.context.shape == (2, 4)
+    assert pair.context_count == 3
+    target, _ = prediction_target(pair, 6, 4, torch.device("cpu"))
+    assert target.sum() == 2
+    assert np.array_equal(pair.context, make_prediction_pair(events, 6, 4, 2, (2, 2)).context)
+
+
+def test_focal_loss_matches_upstream_formula_and_ignores_padding():
+    torch.manual_seed(1)
+    logits = torch.randn(1, 4, 4, 20, requires_grad=True)
+    target = torch.zeros_like(logits)
+    target[0, 1, 1, 0] = 1
+    valid = torch.zeros(1, 4, 4, dtype=torch.bool)
+    valid[:, 1:3, 1:3] = True
+    p = logits.sigmoid()
+    pt = p * target + (1 - p) * (1 - target)
+    mask = valid.unsqueeze(-1).expand_as(target)
+    alpha = 1 - target.sum() / mask.sum()
+    expected = (F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+                * (1 - pt).square() * (alpha * target + (1 - alpha) * (1 - target)) * mask).mean()
+    actual = voxel_focal_loss(logits, target, valid)
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    assert logits.grad[0, 0].count_nonzero() == 0
+    assert logits.grad[0, 1, 1].abs().sum() > 0
+
+
+def test_adapted_checkpoint_hash_separates_cache_and_rejects_changed_weights(tmp_path):
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.device = torch.device("cpu")
+    extractor.model = torch.nn.Linear(1, 1)
+    extractor.model_name, extractor.window_ms = "f3", 20
+    extractor.max_windows, extractor.pool_size = 5, 8
+    event = tmp_path / "event.npy"
+    event.touch()
+    example = Example("id", "event.npy", "q", "a")
+    cache = FeatureCache(extractor, tmp_path, tmp_path)
+    original = cache._cache_path(example, event)
+    torch.save(extractor.model.state_dict(), tmp_path / "f3.pt")
+    identity = hashlib.sha256((tmp_path / "f3.pt").read_bytes()).hexdigest()
+    config = {"f3_adapted": True, "f3_checkpoint_sha256": identity}
+    load_finetuned_f3(extractor, config, tmp_path)
+    assert cache._cache_path(example, event) != original
+    with pytest.raises(ValueError, match="SHA-256"):
+        load_finetuned_f3(extractor, {**config, "f3_checkpoint_sha256": "wrong"}, tmp_path)
+
+
+@pytest.mark.parametrize("objective", ["predictive", "joint", "probe"])
+@pytest.mark.parametrize("micro_batch_size", [1, 2])
+def test_f3_only_training_exports_reloadable_weights_and_records_baseline(
+    tmp_path, monkeypatch, objective, micro_batch_size,
+):
+    root = tmp_path / "data"
+    (root / "event_npy").mkdir(parents=True)
+    examples = []
+    for i in range(6):
+        np.save(root / "event_npy" / f"{i}.npy", _events())
+        examples.append(Example(str(i), f"{i}.npy", "q", "a"))
+    (tmp_path / "test.jsonl").write_text("test")
+    monkeypatch.setattr(f3_pretrain, "load_eventgpt_examples", lambda path: examples)
+    monkeypatch.setattr(f3_pretrain, "read_reviewed_examples", lambda *a, **k: [examples[-1]])
+    monkeypatch.setattr(f3_pretrain, "select_train_validation_examples",
+                        lambda *a, **k: (examples[:1], examples[3:5], 0))
+    labels = tmp_path / "labels.csv"
+    labels.write_text("event_data,class_id\n" + "".join(f"{i}.npy,c{i % 2}\n" for i in range(6)))
+
+    initial = {}
+    class Extractor:
+        def __init__(self, *a, **k):
+            assert k["preserve_aspect_ratio"] is False
+            assert k["center_sensor"] is True
+            self.model = TinyF3()
+            initial.update(copy.deepcopy(self.model.state_dict()))
+
+    monkeypatch.setattr(f3_pretrain, "F3FeatureExtractor", Extractor)
+    monkeypatch.setattr(f3_pretrain, "DEFAULT_F3_SENSOR_SIZE", (2, 2))
+    args = _build_parser().parse_args([
+        "pretrain-f3", "--data-root", str(root), "--annotations", str(tmp_path / "annotations.json"),
+        "--test-jsonl", str(tmp_path / "test.jsonl"), "--train-files", "3",
+        "--validation-files", "2", "--epochs", "1", "--accumulation-steps", "2",
+        "--micro-batch-size", str(micro_batch_size),
+        "--device", "cpu", "--output-dir", str(tmp_path / "run"), "--objective", objective,
+        "--class-labels", str(labels),
+    ])
+    f3_pretrain.run_pretraining(args)
+    config = json.loads((tmp_path / "run/config.json").read_text())
+    assert config["f3_sensor_size"] == [2, 2]
+    metrics = [json.loads(l) for l in (tmp_path / "run/metrics.jsonl").read_text().splitlines()]
+    assert [r["epoch"] for r in metrics] == [0, 1]
+    assert metrics[0]["validation_prediction_loss"] > 0
+    if objective != "predictive":
+        assert metrics[1]["validation_known_class_files"] == 2
+        assert metrics[1]["validation_class_balanced_top1"] is not None
+    state_file = tmp_path / "run/f3.pt"
+    assert config["f3_checkpoint_sha256"] == hashlib.sha256(state_file.read_bytes()).hexdigest()
+    manifest = json.loads((tmp_path / "run/manifest.json").read_text())
+    assert not set(manifest["train_events"]) & set(manifest["validation_events"])
+    assert "5.npy" not in manifest["train_events"]
+    unchanged = all(torch.equal(value, initial[key]) for key, value in torch.load(state_file, weights_only=True).items())
+    assert unchanged == (objective == "probe")

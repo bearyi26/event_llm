@@ -82,7 +82,11 @@ def test_f3_loads_compiled_checkpoint_and_uses_clamped_single_window_mode(monkey
     monkeypatch.setattr(torch.hub, "load", load)
     extractor = F3FeatureExtractor(torch.device("cpu"))
     assert extractor.model is original
+    assert extractor.preserve_aspect_ratio is True
+    assert extractor.reverse_time is True
     assert not original.weight.requires_grad
+    centered = F3FeatureExtractor(torch.device("cpu"), center_sensor=True)
+    assert centered.preserve_aspect_ratio is False
 
 
 def test_f3_aspect_and_polarity_features_preserve_orientation(tmp_path) -> None:
@@ -120,25 +124,123 @@ def test_f3_aspect_and_polarity_features_preserve_orientation(tmp_path) -> None:
     assert torch.equal(features[..., 3], flipped[..., 2])
 
 
-def test_f3_reverse_time_reaches_model(tmp_path) -> None:
-    class Model:
-        def __call__(self, points, counts):
+def test_f3_reverse_time_reaches_model(tmp_path, monkeypatch) -> None:
+    class Model(torch.nn.Module):
+        w, h = 2, 2
+
+        def __init__(self):
+            super().__init__()
+            self.multi_hash_encoder = torch.nn.Module()
+            self.multi_hash_encoder.resolutions = torch.ones(1)
+
+        def forward(self, points, counts):
             self.points = points.clone()
             return torch.ones(1, 2, 2, 1)
 
     event_file = tmp_path / "event.npy"
     np.save(event_file, {
-        "x": np.array([0, 1]), "y": np.array([0, 1]),
-        "t": np.array([0, 19_999]), "p": np.array([0, 1]),
+        "x": np.array([0, 0, 0, 0, 1, 1]), "y": np.array([0, 0, 0, 0, 1, 1]),
+        "t": np.array([0, 1, 999, 1000, 19_000, 19_999]), "p": np.array([0, 1, 0, 1, 0, 1]),
     })
-    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
-    extractor.model = Model()
-    extractor.device = torch.device("cpu")
-    extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 1, 2
-    extractor.preserve_aspect_ratio, extractor.polarity_features = False, False
-    extractor.reverse_time = True
+    monkeypatch.setattr(torch.hub, "load", lambda *args, **kwargs: SimpleNamespace(_orig_mod=Model()))
+    extractor = F3FeatureExtractor(torch.device("cpu"), max_windows=1, pool_size=2)
     extractor.extract(event_file)
-    assert extractor.model.points[:, 2].tolist() == pytest.approx([1.0, 0.0])
+    assert extractor.model.points[:, 2].tolist() == pytest.approx([1.0, 0.95, 0.95, 0.95, 0.05, 0.0])
+
+
+@pytest.mark.parametrize(
+    ("source_size", "field_size", "expected"),
+    [
+        ((640, 480), (1280, 720), [[160 / 1280, 0], [(160 + 639 * 1.5) / 1280, 479 * 1.5 / 720]]),
+        ((8, 2), (8, 4), [[0, 1 / 4], [7 / 8, 2 / 4]]),
+    ],
+)
+def test_default_f3_resize_uses_same_scale_on_both_axes(
+    tmp_path, monkeypatch, source_size, field_size, expected,
+) -> None:
+    class Model(torch.nn.Module):
+        w, h = field_size
+
+        def __init__(self):
+            super().__init__()
+            self.multi_hash_encoder = torch.nn.Module()
+            self.multi_hash_encoder.resolutions = torch.ones(1)
+
+        def forward(self, points, counts):
+            self.points = points.clone()
+            return torch.ones(1, 2, 2, 1)
+
+    path = tmp_path / "events.npy"
+    np.save(path, {
+        "x": np.array([0, source_size[0] - 1]), "y": np.array([0, source_size[1] - 1]),
+        "t": np.array([0, 1000]), "p": np.array([0, 1]),
+    })
+    monkeypatch.setattr(torch.hub, "load", lambda *args, **kwargs: SimpleNamespace(_orig_mod=Model()))
+    extractor = F3FeatureExtractor(
+        torch.device("cpu"), max_windows=1, pool_size=2, sensor_size=source_size,
+    )
+    extractor.extract(path)
+    np.testing.assert_allclose(extractor.model.points[:, :2].numpy(), expected, atol=1e-6)
+
+
+def test_fixed_sensor_size_keeps_sparse_clip_coordinates_and_checks_bounds(tmp_path, monkeypatch) -> None:
+    class Model(torch.nn.Module):
+        w, h = 1280, 720
+
+        def __init__(self):
+            super().__init__()
+            self.multi_hash_encoder = torch.nn.Module()
+            self.multi_hash_encoder.resolutions = torch.ones(1)
+
+        def forward(self, points, counts):
+            self.points = points.clone()
+            return torch.ones(1, 2, 2, 1)
+
+    monkeypatch.setattr(torch.hub, "load", lambda *args, **kwargs: SimpleNamespace(_orig_mod=Model()))
+    extractor = F3FeatureExtractor(torch.device("cpu"), max_windows=1, pool_size=2)
+    path = tmp_path / "events.npy"
+    events = {
+        "x": np.array([100, 639]), "y": np.array([100, 479]),
+        "t": np.array([0, 1000]), "p": np.array([0, 1]),
+    }
+    np.save(path, events)
+    extractor.extract(path)
+    full_point = extractor.model.points[0, :2].clone()
+    events["x"][1], events["y"][1] = 300, 200
+    np.save(path, events)
+    extractor.extract(path)
+    torch.testing.assert_close(extractor.model.points[0, :2], full_point)
+    torch.testing.assert_close(full_point, torch.tensor([(160 + 150) / 1280, 150 / 720]))
+    events["x"][1] = 640
+    np.save(path, events)
+    with pytest.raises(ValueError, match="outside 640x480"):
+        extractor.extract(path)
+    events["x"][1], events["y"][1] = 300, 480
+    np.save(path, events)
+    with pytest.raises(ValueError, match="outside 640x480"):
+        extractor.extract(path)
+
+
+def test_f3_sensor_centering_preserves_pixel_scale(tmp_path) -> None:
+    class Model:
+        w, h = 8, 4
+
+        def __call__(self, points, counts):
+            self.points = points.clone()
+            return torch.ones(1, 8, 4, 1)
+
+    path = tmp_path / "events.npy"
+    np.save(path, {"x": np.array([0, 3]), "y": np.array([0, 1]),
+                   "t": np.array([0, 1000]), "p": np.array([0, 1])})
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.device = torch.device("cpu")
+    extractor.model = Model()
+    extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 1, 2
+    extractor.reverse_time, extractor.center_sensor = True, True
+    extractor.preserve_aspect_ratio, extractor.polarity_features = False, False
+    extractor.extract(path)
+    assert extractor.model.points[:, 0].tolist() == pytest.approx([2 / 8, 5 / 8])
+    assert extractor.model.points[:, 1].tolist() == pytest.approx([1 / 4, 2 / 4])
 
 
 def test_f3_checkpoint_config_restores_time_convention(monkeypatch) -> None:
@@ -166,6 +268,8 @@ def test_f3_feature_cache_separates_preprocessing_options(tmp_path) -> None:
     ]
     assert len(set(paths)) == 5
     assert paths[0] == FeatureCache(SimpleNamespace(**base), tmp_path, tmp_path)._cache_path(example, file)
+    fixed = FeatureCache(SimpleNamespace(**base, sensor_size=(640, 480)), tmp_path, tmp_path)
+    assert fixed._cache_path(example, file) != paths[0]
 
 
 def test_trainable_f3_features_preserve_gradients_and_cannot_be_cached(tmp_path) -> None:

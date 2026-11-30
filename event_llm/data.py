@@ -18,6 +18,8 @@ CATEGORIES = (
     "scene_relationships",
 )
 
+DEFAULT_F3_SENSOR_SIZE = (640, 480)
+
 
 @dataclass(frozen=True)
 class Example:
@@ -129,11 +131,28 @@ def load_event_stream(event_file: Path) -> dict[str, np.ndarray]:
     return arrays
 
 
+def event_sensor_size(
+    events: dict[str, np.ndarray], sensor_size: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    if sensor_size is None:
+        width = int(events["x"].max()) + 1
+        height = int(events["y"].max()) + 1
+    else:
+        width, height = sensor_size
+        if (np.any(events["x"] < 0) or np.any(events["x"] >= width)
+                or np.any(events["y"] < 0) or np.any(events["y"] >= height)):
+            raise ValueError(f"Event coordinates outside {width}x{height} sensor")
+    if width <= 0 or height <= 0:
+        raise ValueError("Event stream has invalid spatial dimensions")
+    return width, height
+
+
 def make_event_windows(
     event_data: dict[str, np.ndarray],
     window_ms: int = 20,
     max_windows: int = 5,
     f3_reverse_time: bool = False,
+    sensor_size: tuple[int, int] | None = None,
 ) -> list[EventWindow]:
     if window_ms <= 0 or max_windows <= 0:
         raise ValueError("window_ms and max_windows must be positive")
@@ -149,10 +168,7 @@ def make_event_windows(
             f"{max_windows * window_ms} ms configured maximum"
         )
 
-    width = int(event_data["x"].max()) + 1
-    height = int(event_data["y"].max()) + 1
-    if width <= 0 or height <= 0:
-        raise ValueError("Event stream has invalid spatial dimensions")
+    width, height = event_sensor_size(event_data, sensor_size)
 
     windows: list[EventWindow] = []
     for index in range(max_windows):
@@ -179,6 +195,16 @@ def make_event_windows(
             raise ValueError("Normalized event coordinates must be finite and in [0, 1]")
         windows.append(EventWindow(points, True))
     return windows
+
+
+def f3_sensor_geometry(
+    events: dict[str, np.ndarray], width: int, height: int,
+    sensor_size: tuple[int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    sensor_w, sensor_h = event_sensor_size(events, sensor_size)
+    if sensor_w > width or sensor_h > height:
+        raise ValueError("Sensor dimensions exceed the F3 field; resizing is not implicit")
+    return sensor_w, sensor_h, (width - sensor_w) // 2, (height - sensor_h) // 2
 
 
 def read_reviewed_examples(review_file: Path, expected_count: int = 100) -> list[Example]:

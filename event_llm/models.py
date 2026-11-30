@@ -13,7 +13,10 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from event_llm.data import Example, load_event_stream, make_event_windows, resolve_event_path
+from event_llm.data import (
+    DEFAULT_F3_SENSOR_SIZE, Example, event_sensor_size, f3_sensor_geometry,
+    load_event_stream, make_event_windows, resolve_event_path,
+)
 
 
 DEFAULT_F3_MODEL = "1280x720x20_patchff_ds1_small"
@@ -37,18 +40,25 @@ class F3FeatureExtractor:
         window_ms: int = 20,
         max_windows: int = 5,
         pool_size: int = 8,
-        preserve_aspect_ratio: bool = False,
+        preserve_aspect_ratio: bool | None = None,
         polarity_features: bool = False,
-        reverse_time: bool = False,
+        reverse_time: bool = True,
+        center_sensor: bool = False,
+        sensor_size: tuple[int, int] | None = DEFAULT_F3_SENSOR_SIZE,
     ) -> None:
         self.device = device
         self.model_name = model_name
         self.window_ms = window_ms
         self.max_windows = max_windows
         self.pool_size = pool_size
-        self.preserve_aspect_ratio = preserve_aspect_ratio
+        self.preserve_aspect_ratio = not center_sensor if preserve_aspect_ratio is None else preserve_aspect_ratio
         self.polarity_features = polarity_features
         self.reverse_time = reverse_time
+        self.center_sensor = center_sensor
+        self.sensor_size = sensor_size
+        self.checkpoint_identity = ""
+        if center_sensor and self.preserve_aspect_ratio:
+            raise ValueError("Sensor centering and aspect-ratio scaling are mutually exclusive")
         self.trainable = False
         # F3 creates unregistered tensors on the current CUDA device at initialization.
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
@@ -95,11 +105,14 @@ class F3FeatureExtractor:
 
     def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
         event_data = load_event_stream(event_file)
+        sensor_size = getattr(self, "sensor_size", None)
+        width, height = event_sensor_size(event_data, sensor_size)
         windows = make_event_windows(
             event_data,
             window_ms=self.window_ms,
             max_windows=self.max_windows,
             f3_reverse_time=self.reverse_time,
+            sensor_size=sensor_size,
         )
         feature_rows: list[torch.Tensor | None] = [None] * self.max_windows
         feature_dim: int | None = None
@@ -109,10 +122,15 @@ class F3FeatureExtractor:
             for index, window in enumerate(windows):
                 if not window.has_events:
                     continue
-                points_array = window.points.copy() if self.preserve_aspect_ratio else window.points
+                centered = getattr(self, "center_sensor", False)
+                points_array = window.points.copy() if self.preserve_aspect_ratio or centered else window.points
+                if centered:
+                    width, height, x, y = f3_sensor_geometry(
+                        event_data, self.model.w, self.model.h, sensor_size,
+                    )
+                    points_array[:, 0] = (points_array[:, 0] * width + x) / self.model.w
+                    points_array[:, 1] = (points_array[:, 1] * height + y) / self.model.h
                 if self.preserve_aspect_ratio:
-                    width = int(event_data["x"].max()) + 1
-                    height = int(event_data["y"].max()) + 1
                     ratio = (width / height) / (self.model.w / self.model.h)
                     axis, scale = (0, ratio) if ratio <= 1 else (1, 1 / ratio)
                     points_array[:, axis] = points_array[:, axis] * scale + (1 - scale) / 2
@@ -186,6 +204,14 @@ class FeatureCache:
             identity.append("polarity-counts-v1")
         if getattr(self.extractor, "reverse_time", False):
             identity.append("f3-reverse-time-1ms-v1")
+        if getattr(self.extractor, "center_sensor", False):
+            identity.append("f3-center-sensor-v1")
+        sensor_size = getattr(self.extractor, "sensor_size", None)
+        if sensor_size is not None:
+            identity.append(f"f3-sensor-size-{sensor_size[0]}x{sensor_size[1]}-v1")
+        checkpoint_identity = getattr(self.extractor, "checkpoint_identity", "")
+        if checkpoint_identity:
+            identity.append(checkpoint_identity)
         cache_identity = "|".join(identity)
         digest = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()
         return self.cache_dir / f"{digest}.pt"

@@ -55,9 +55,12 @@ export DATA_ROOT=/workspace/datasets
 
 Each annotation row has `id`, `event_data`, and a two-turn `conversations`
 list. Event files are NumPy object arrays containing numeric `x`, `y`, `t`,
-and `p` arrays. The loader follows EventGPT's spatial convention
-(`max(x) + 1`, `max(y) + 1`) and creates successive 20 ms windows. F3 receives
-normalized `(x, y, t, p)` event coordinates. Because EventGPT's files use NumPy
+and `p` arrays. The loader creates successive 20 ms windows. New F3 runs use a
+fixed 640-by-480 source field, validate event coordinates against it, and
+uniformly resize and center it in the F3 field, preserving its aspect ratio.
+F3 receives normalized `(x, y, t, p)` event coordinates. Voxel and CLIP
+preprocessing continue to infer dimensions from observed maxima.
+Because EventGPT's files use NumPy
 object arrays, they require pickle loading; only use files from the trusted
 dataset source.
 
@@ -169,6 +172,108 @@ checkpoints, including validation and later training from them. Warm starts
 load weights, not optimizer state. This is a separate experiment from the
 proposal's frozen-F3 baseline and does not guarantee better predictions.
 
+### Adapt F3 before freezing it
+
+`pretrain-f3` trains the event encoder without loading Nemotron or using answer
+text. It supports `predictive` (future events), `joint` (future events plus an
+object-class head), and `probe` (only a linear head, F3 frozen). This is an
+experimental domain-adaptation path, not a reproduction of F3's full original
+training data or schedule.
+
+The pilot takes the first complete 20 ms context followed by a disjoint 20 ms
+future interval from each selected event file. It uses upstream-style centered
+sensor coordinates, reverse-time 1 ms context bins, forward-time binary future
+occupancy, a valid-sensor mask, and class-balanced voxel focal loss with gamma
+2. Loss normalization matches upstream, including masked padding in the mean.
+Clip slicing uses explicit half-open intervals rather than upstream's HDF5
+millisecond-index mapping. Polarity is ignored by the released prediction head.
+New pilot runs use the same fixed 640-by-480 source field and reject coordinates
+outside it. Sensors larger than F3's field fail explicitly, rather than being
+silently resized.
+Context counts above 800,000 are deterministically subsampled; future occupancy
+uses all events. Short clips or empty context/future intervals are reported in
+the manifest, not treated as valid training pairs.
+
+Training is sampled by **distinct event file**, not QA row. All fixed test and
+validation event files are excluded, including validation files not selected
+for pilot evaluation. The original 1,000-row validation split is reconstructed
+before selecting distinct evaluation files. With the same seed, file counts
+and label options, frozen and adapted probes use the same event files.
+
+For a small predictive pilot using both GPUs:
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 \
+.venv/bin/torchrun --standalone --nproc-per-node=2 -m event_llm.cli pretrain-f3 \
+  --distributed --data-root /workspace/datasets \
+  --annotations /workspace/datasets/EventGPT_Instruction_Subset.json \
+  --test-jsonl /workspace/eventgpt_snapshot_20261129T210740Z/test.jsonl \
+  --validation-data-root /workspace/eventgpt_snapshot_20261129T210740Z \
+  --train-files 5000 --validation-files 128 --epochs 3 \
+  --objective predictive --learning-rate 1e-6 --accumulation-steps 8 \
+  --micro-batch-size 2 \
+  --output-dir runs/f3_predictive_pilot
+```
+
+For semantic supervision, supply `--objective joint --class-labels labels.csv`.
+The checked CSV must contain `event_data,class_id`, with one row per labeled
+event file. Unlisted files contribute only predictive loss. Alternatively,
+explicitly opt in to `--filename-class-labels`, which derives **weak, unverified**
+synset IDs from supported paths. Do not equate these with reviewed labels or
+general scene/action supervision. The default class-loss weight is `0.001`;
+log both component losses and tune on validation rather than assuming this
+weight is optimal. Use a new output directory for each run.
+
+To establish recognition baselines, run the same command with `--objective
+probe --filename-class-labels` (or the checked CSV) and a new output directory.
+Then repeat that probe with `--encoder-checkpoint runs/f3_predictive_pilot`.
+Use identical probe settings and seed. Probes select labeled training files,
+freeze F3, normalize pooled 4-by-4 sensor-region features, and train only a
+fresh linear classifier. Reported top-1, top-5 and class-balanced top-1 cover
+only validation labels seen in training; known-label coverage and represented
+class counts are reported alongside them. A tiny known-class subset is not
+evidence of general recognition quality.
+
+The default F3 learning rate is `1e-6` and the classifier rate is `1e-3`.
+AdamW rates decay linearly to 10% over the requested optimizer updates.
+`--accumulation-steps` counts global event files per update.
+`--micro-batch-size` controls actual event files per GPU forward pass (default
+1). For example, two GPUs, micro-batch 2 and accumulation 8 use two forward/
+backward passes per GPU per update. Uneven final batches retain their
+per-file weighting. Variable-length event lists are concatenated and scattered
+into separate feature fields, then processed together by F3's convolutional
+backbone. Activation checkpointing remains enabled for trainable F3. Start at
+2 and measure peak memory and throughput; larger event counts increase memory
+requirements, and filling VRAM is not itself a speed improvement. A requested
+micro-batch larger than the local accumulation group cannot increase the
+effective batch. Mini-batching supports the published non-upsampling F3
+architecture; unsupported variants fail explicitly.
+
+Preparation and validation print progress, and training logs report rank
+zero's peak allocated GPU memory. The pilot
+records an epoch-zero baseline and every epoch in `metrics.jsonl`, and saves
+the best predictive-loss encoder (best class-loss head for probes), including
+epoch zero if adaptation never improves that criterion. Joint selection is
+still by predictive loss, **not semantic accuracy**; compare fresh frozen
+probes before deciding to scale up.
+
+Exports contain `f3.pt`, `config.json`, `manifest.json`, and, for supervised
+runs, `classifier.pt`. They are weight exports, not optimizer-resume snapshots.
+Output directories must not already exist. The manifest records selected
+files, held-out exclusions, skipped clips and audited clip statistics.
+
+Once an encoder passes the recognition check, train a **fresh** language
+adapter using the existing `train` command with
+`--f3-checkpoint runs/f3_predictive_pilot`, the same test and validation split,
+and a new output directory. Do not combine it with `--init-checkpoint`.
+F3 is frozen unless `--finetune-f3` is explicitly supplied. Reverse-time
+encoding and sensor centering are restored automatically. Downstream
+checkpoints include the F3 weights; SHA-256 identities isolate feature caches
+and detect mismatched weights during reload. Existing checkpoints retain
+their original preprocessing and caching behavior. For a matched original-F3
+adapter control, use `--f3-reverse-time --f3-center-sensor` without an adapted
+checkpoint.
+
 To train on newly downloaded data while retaining validation examples from a
 frozen snapshot, pass `--data-root` for the expanded dataset and
 `--validation-data-root` for the snapshot. Use the same annotations, test
@@ -177,25 +282,32 @@ Training excludes the selected validation and test event files. Keep the
 snapshot unchanged and compare the checkpoint's `validation_ids_sha256` when
 comparing runs; `validate_grounding` also verifies that hash.
 
+New F3 adapter runs encode event age from each fixed window end in 1 ms bins,
+normalized by the window duration. This matches the time-coordinate convention
+of the upstream F3 loader for the default 20 ms window. A partial final window
+still uses the configured fixed endpoint. Event selection and spatial
+normalization differ from upstream. Use `--no-f3-reverse-time` to train with
+the previous forward-time convention. Existing checkpoints retain their saved
+convention when evaluated or warm-started; pass `--f3-reverse-time` explicitly
+to warm-start a forward-time adapter with reverse-time inputs instead.
+
+New F3 adapter runs uniformly resize the fixed 640-by-480 source field to fit
+and center it without changing its aspect ratio. Out-of-bounds events raise an
+error. This is resizing, not upstream's native-scale centering.
+Use `--f3-center-sensor` for native-scale centering, or
+`--no-f3-preserve-aspect-ratio` for the previous stretched input. Centering and
+aspect-preserving resizing cannot be enabled together. Existing checkpoints
+retain their saved spatial convention and, when no sensor size was saved,
+their inferred dimensions when evaluated or warm-started.
+
 Optional F3 input changes can be tested independently:
 
-- `--f3-reverse-time` encodes event age from each fixed window end in 1 ms
-  bins, normalized by the window duration, matching the time-coordinate
-  convention of the upstream F3 loader. A partial final window still uses the
-  configured fixed window endpoint (20 ms by default). Event selection and
-  spatial normalization are not otherwise changed, so this is not a full
-  reproduction of the upstream loader.
-- `--f3-preserve-aspect-ratio` centers events in the F3 field without stretching
-  their inferred spatial aspect ratio. The input dimensions are inferred from
-  the maximum event coordinates, so sparse streams may not reveal the true
-  sensor dimensions.
 - `--f3-polarity-features` appends two normalized polarity-count maps to the
   pooled F3 features. The frozen F3 checkpoint itself remains polarity-blind;
   the extra maps give the adapter direct access to coarse polarity information.
 
-These options are off by default, stored in checkpoint configuration, and use
-separate feature-cache entries. Existing checkpoints retain their original
-forward-time behavior.
+Polarity features are off by default. Preprocessing options are stored in checkpoint
+configuration and use separate feature-cache entries.
 They change the input distribution, so they require adapter training and do
 not guarantee better answers. An existing compatible adapter can be warm-started
 with the polarity option: its two new input weights start at zero. A larger

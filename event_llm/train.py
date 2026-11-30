@@ -18,6 +18,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from event_llm.data import (
+    DEFAULT_F3_SENSOR_SIZE,
     Example,
     event_class_id,
     load_eventgpt_examples,
@@ -57,6 +58,10 @@ def _save_checkpoint(
         f3_tmp = output_dir / "f3.pt.tmp"
         torch.save(f3_model.state_dict(), f3_tmp)
         f3_tmp.replace(output_dir / "f3.pt")
+        config = {
+            **config,
+            "f3_checkpoint_sha256": hashlib.sha256((output_dir / "f3.pt").read_bytes()).hexdigest(),
+        }
     config_payload = {
         **config,
         "epoch": epoch,
@@ -287,8 +292,13 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("The grounded adapter variant requires the F3 backend")
     if args.backend != "f3" and (
         args.f3_preserve_aspect_ratio or args.f3_polarity_features or args.f3_reverse_time
+        or args.f3_center_sensor or args.f3_checkpoint
     ):
         raise ValueError("F3 preprocessing options require the F3 backend")
+    if args.f3_checkpoint and args.init_checkpoint:
+        raise ValueError("Use --f3-checkpoint with a fresh adapter, not --init-checkpoint")
+    if args.f3_center_sensor and args.f3_preserve_aspect_ratio:
+        raise ValueError("Sensor centering and aspect-ratio scaling are mutually exclusive")
     if args.resize_spatial_embeddings and (args.backend != "f3" or not args.init_checkpoint):
         raise ValueError("Spatial embedding resizing requires an initial F3 checkpoint")
     if args.event_class_loss_weight and (args.adapter_variant != "grounded" or args.mode != "autoregressive"):
@@ -343,6 +353,25 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             flush=True,
         )
         print("Initializing event encoder, language model, and feature cache...", flush=True)
+    source_config = {}
+    if args.init_checkpoint:
+        source_config = json.loads(
+            (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
+        )
+    reverse_time = args.f3_reverse_time
+    if reverse_time is None:
+        reverse_time = (
+            source_config.get("f3_reverse_time", False)
+            if args.init_checkpoint and args.backend == "f3" else args.backend == "f3"
+        )
+    preserve_aspect_ratio = args.f3_preserve_aspect_ratio
+    if preserve_aspect_ratio is None:
+        if args.f3_center_sensor or args.f3_checkpoint:
+            preserve_aspect_ratio = False
+        elif args.init_checkpoint and args.backend == "f3":
+            preserve_aspect_ratio = source_config.get("f3_preserve_aspect_ratio", False)
+        else:
+            preserve_aspect_ratio = args.backend == "f3"
     extractor_config = {
         "backend": args.backend,
         "f3_model": args.f3_model,
@@ -350,18 +379,47 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "window_ms": args.window_ms,
         "max_windows": args.max_windows,
         "pool_size": args.pool_size,
-        "f3_preserve_aspect_ratio": args.f3_preserve_aspect_ratio,
+        "f3_preserve_aspect_ratio": preserve_aspect_ratio,
         "f3_polarity_features": args.f3_polarity_features,
-        "f3_reverse_time": args.f3_reverse_time,
+        "f3_reverse_time": reverse_time,
+        "f3_center_sensor": args.f3_center_sensor,
+        "f3_sensor_size": (
+            source_config.get("f3_sensor_size") if args.init_checkpoint
+            else list(DEFAULT_F3_SENSOR_SIZE) if args.backend == "f3" else None
+        ),
     }
-    extractor = build_extractor(extractor_config, device)
-    source_config = {}
-    if args.init_checkpoint:
-        source_config = json.loads(
-            (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
+    encoder_config = {}
+    if args.f3_checkpoint:
+        if args.f3_reverse_time is False:
+            raise ValueError("Adapted F3 requires reverse-time encoding")
+        encoder_config = json.loads((Path(args.f3_checkpoint) / "config.json").read_text())
+        if encoder_config.get("stage") != "f3-pretraining" or not encoder_config.get("f3_adapted"):
+            raise ValueError("--f3-checkpoint requires an adapted F3-only checkpoint")
+        if (encoder_config["f3_model"] != args.f3_model
+                or encoder_config["window_ms"] != args.window_ms):
+            raise ValueError("F3-only checkpoint model and window duration must match training")
+        if encoder_config["test_sha256"] != hashlib.sha256(test_file.read_bytes()).hexdigest():
+            raise ValueError("F3-only checkpoint used a different fixed test set")
+        validation_digest = hashlib.sha256(json.dumps([e.id for e in validation_examples]).encode()).hexdigest()
+        if encoder_config["validation_ids_sha256"] != validation_digest:
+            raise ValueError("F3-only checkpoint used a different validation split")
+        if args.f3_preserve_aspect_ratio:
+            raise ValueError("Adapted F3 requires sensor centering, not aspect-ratio scaling")
+        extractor_config.update(
+            f3_reverse_time=True, f3_center_sensor=True,
+            f3_sensor_size=encoder_config.get("f3_sensor_size"),
         )
+    extractor = build_extractor(extractor_config, device)
+    if args.f3_checkpoint:
+        load_finetuned_f3(extractor, encoder_config, Path(args.f3_checkpoint))
+    if args.init_checkpoint:
         load_finetuned_f3(extractor, source_config, Path(args.init_checkpoint))
     f3_finetuned = args.finetune_f3 or source_config.get("f3_finetuned", False)
+    f3_adapted = bool(args.f3_checkpoint) or source_config.get("f3_adapted", False)
+    if source_config.get("f3_adapted", False):
+        for key in ("f3_reverse_time", "f3_center_sensor"):
+            if source_config.get(key, False) != extractor_config.get(key, False):
+                raise ValueError(f"Adapted F3 warm start requires matching {key}")
     if args.finetune_f3:
         if not isinstance(extractor, F3FeatureExtractor):
             raise ValueError("F3 fine-tuning requires an F3 extractor")
@@ -426,7 +484,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             Path(args.init_checkpoint),
             hashlib.sha256(test_file.read_bytes()).hexdigest(),
         )
-    f3_model = extractor.model if f3_finetuned and isinstance(extractor, F3FeatureExtractor) else None
+    f3_model = extractor.model if (f3_finetuned or f3_adapted) and isinstance(extractor, F3FeatureExtractor) else None
     f3_parameters = [p for p in f3_model.parameters() if p.requires_grad] if args.finetune_f3 else []
     trainable_parameters = list(adapter.parameters()) + f3_parameters
     if world_size > 1:
@@ -455,6 +513,9 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "learning_rate": args.learning_rate,
         "finetune_f3": args.finetune_f3,
         "f3_finetuned": f3_finetuned,
+        "f3_adapted": f3_adapted,
+        "f3_checkpoint_sha256": getattr(extractor, "checkpoint_identity", "") if f3_adapted else None,
+        "f3_checkpoint": args.f3_checkpoint,
         "f3_learning_rate": args.f3_learning_rate if args.finetune_f3 else None,
         "grounding_loss_weight": args.grounding_loss_weight,
         "grounding_margin": args.grounding_margin,

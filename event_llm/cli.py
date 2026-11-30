@@ -152,11 +152,16 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--f3-model", default="1280x720x20_patchff_ds1_small")
     train.add_argument("--finetune-f3", action="store_true", help="Jointly train F3 and the adapter")
     train.add_argument("--f3-learning-rate", type=float, default=1e-6)
-    train.add_argument("--f3-preserve-aspect-ratio", action="store_true")
+    train.add_argument("--f3-checkpoint", default=None, help="F3-only pilot checkpoint; trains a fresh adapter")
+    train.add_argument(
+        "--f3-preserve-aspect-ratio", action=argparse.BooleanOptionalAction, default=None,
+        help="Resize F3 input uniformly to fit the field (default for new F3 runs)",
+    )
+    train.add_argument("--f3-center-sensor", action="store_true")
     train.add_argument("--f3-polarity-features", action="store_true")
     train.add_argument(
-        "--f3-reverse-time", action="store_true",
-        help="Encode F3 timestamps as 1 ms-binned age from each fixed window end",
+        "--f3-reverse-time", action=argparse.BooleanOptionalAction, default=None,
+        help="Encode F3 timestamps as 1 ms-binned age (default for new F3 runs)",
     )
     train.add_argument("--lm-model", default="nvidia/Nemotron-Labs-Diffusion-3B")
     train.add_argument("--window-ms", type=int, default=20)
@@ -178,6 +183,34 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--no-feature-cache", action="store_true")
     train.add_argument("--output-dir", default=None)
     train.set_defaults(handler=None)
+
+    pretrain = commands.add_parser("pretrain-f3", help="Adapt F3 with future events or train a frozen-feature probe")
+    _add_dataset_arguments(pretrain)
+    pretrain.add_argument("--test-jsonl", default="data/test.jsonl")
+    pretrain.add_argument("--test-count", type=int, default=100)
+    pretrain.add_argument("--validation-data-root", default=None)
+    pretrain.add_argument("--validation-limit", type=int, default=1000)
+    pretrain.add_argument("--train-files", type=int, default=5000)
+    pretrain.add_argument("--validation-files", type=int, default=128)
+    pretrain.add_argument("--f3-model", default="1280x720x20_patchff_ds1_small")
+    pretrain.add_argument("--encoder-checkpoint", default=None)
+    pretrain.add_argument("--objective", choices=("predictive", "joint", "probe"), default="predictive")
+    labels = pretrain.add_mutually_exclusive_group()
+    labels.add_argument("--class-labels", default=None, help="Checked CSV: event_data,class_id")
+    labels.add_argument("--filename-class-labels", action="store_true", help="Opt in to weak synset labels from filenames")
+    pretrain.add_argument("--class-loss-weight", type=float, default=0.001)
+    pretrain.add_argument("--epochs", type=int, default=3)
+    pretrain.add_argument("--learning-rate", type=float, default=1e-6)
+    pretrain.add_argument("--head-learning-rate", type=float, default=1e-3)
+    pretrain.add_argument("--accumulation-steps", type=int, default=8, help="Global event files per optimizer update")
+    pretrain.add_argument("--micro-batch-size", type=int, default=1, help="Event files per GPU forward pass")
+    pretrain.add_argument("--max-context-events", type=int, default=800000)
+    pretrain.add_argument("--log-every", type=int, default=25)
+    pretrain.add_argument("--seed", type=int, default=42)
+    pretrain.add_argument("--device", default=None)
+    pretrain.add_argument("--distributed", action="store_true")
+    pretrain.add_argument("--output-dir", required=True)
+    pretrain.set_defaults(handler=None)
 
     evaluate = commands.add_parser("evaluate", help="Generate answers and report latency/LLM scores")
     evaluate.add_argument("--data-root", default=DEFAULT_DATA_ROOT)
@@ -211,6 +244,11 @@ def main() -> None:
         from event_llm.train import run_training
 
         run_training(args)
+        return
+    if args.command == "pretrain-f3":
+        from event_llm.f3_pretrain import run_pretraining
+
+        run_pretraining(args)
         return
     if args.command == "evaluate":
         from event_llm.evaluate import run_evaluation

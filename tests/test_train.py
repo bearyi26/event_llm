@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -141,11 +142,133 @@ def test_reverse_time_is_stored_in_checkpoint_config(tmp_path: Path, monkeypatch
     seen = []
     monkeypatch.setattr(train, "build_extractor", lambda config, device: seen.append(config.copy()))
     args = _args(tmp_path, "reverse-time")
-    args.f3_reverse_time = True
     train.run_training(args)
     config = json.loads((tmp_path / "reverse-time" / "config.json").read_text())
     assert seen[0]["f3_reverse_time"] is True
     assert config["f3_reverse_time"] is True
+    assert seen[0]["f3_preserve_aspect_ratio"] is True
+    assert config["f3_preserve_aspect_ratio"] is True
+    assert seen[0]["f3_sensor_size"] == [640, 480]
+    assert config["f3_sensor_size"] == [640, 480]
+
+
+@pytest.mark.parametrize(
+    ("backend", "options", "source", "expected"),
+    [
+        ("f3", ["--no-f3-preserve-aspect-ratio"], None, False),
+        ("f3", ["--f3-center-sensor"], None, False),
+        ("voxel", [], None, False),
+        ("clip", [], None, False),
+        ("f3", [], {}, False),
+        ("f3", [], {"f3_preserve_aspect_ratio": True}, True),
+        ("f3", ["--f3-preserve-aspect-ratio"], {}, True),
+        ("f3", ["--f3-center-sensor"], {"f3_preserve_aspect_ratio": True}, False),
+    ],
+)
+def test_training_resolves_spatial_convention(
+    tmp_path: Path, monkeypatch, backend: str, options: list[str],
+    source: dict | None, expected: bool,
+) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    seen = []
+    monkeypatch.setattr(train, "build_extractor", lambda config, device: seen.append(config.copy()))
+    monkeypatch.setattr(train, "_initialize_adapter", lambda *args: None)
+    args = _args(tmp_path, "run")
+    args.backend = backend
+    parsed = _build_parser().parse_args(["train", *options])
+    args.f3_preserve_aspect_ratio = parsed.f3_preserve_aspect_ratio
+    args.f3_center_sensor = parsed.f3_center_sensor
+    if source is not None:
+        checkpoint = tmp_path / "source"
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(json.dumps(source))
+        args.init_checkpoint = str(checkpoint)
+    train.run_training(args)
+    config = json.loads((tmp_path / "run" / "config.json").read_text())
+    assert seen[0]["f3_preserve_aspect_ratio"] is expected
+    assert config["f3_preserve_aspect_ratio"] is expected
+    assert config["f3_center_sensor"] is args.f3_center_sensor
+
+
+def test_explicit_center_and_resize_are_mutually_exclusive(tmp_path: Path) -> None:
+    args = _args(tmp_path, "run")
+    args.f3_center_sensor = True
+    args.f3_preserve_aspect_ratio = True
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        train.run_training(args)
+
+
+@pytest.mark.parametrize("explicit_resize", [False, True])
+@pytest.mark.parametrize("sensor_size", [None, [640, 480]])
+def test_adapted_f3_keeps_centered_geometry(
+    tmp_path: Path, monkeypatch, explicit_resize: bool, sensor_size: list[int] | None,
+) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    seen = []
+    monkeypatch.setattr(train, "build_extractor", lambda config, device: seen.append(config.copy()))
+    monkeypatch.setattr(train, "load_finetuned_f3", lambda *args: None)
+    args = _args(tmp_path, "run")
+    checkpoint = tmp_path / "encoder"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({
+        "stage": "f3-pretraining", "f3_adapted": True,
+        "f3_model": args.f3_model, "window_ms": args.window_ms,
+        "f3_sensor_size": sensor_size,
+        "test_sha256": hashlib.sha256(b"test").hexdigest(),
+        "validation_ids_sha256": hashlib.sha256(json.dumps(["5", "6", "7"]).encode()).hexdigest(),
+    }))
+    args.f3_checkpoint = str(checkpoint)
+    if explicit_resize:
+        args.f3_preserve_aspect_ratio = True
+        with pytest.raises(ValueError, match="requires sensor centering"):
+            train.run_training(args)
+    else:
+        train.run_training(args)
+        assert seen[0]["f3_preserve_aspect_ratio"] is False
+        assert seen[0]["f3_center_sensor"] is True
+        assert seen[0]["f3_sensor_size"] == sensor_size
+        assert json.loads((tmp_path / "run" / "config.json").read_text())["f3_center_sensor"] is True
+
+
+@pytest.mark.parametrize(
+    ("backend", "option", "source", "expected"),
+    [
+        ("f3", "--no-f3-reverse-time", None, False),
+        ("voxel", None, None, False),
+        ("clip", None, None, False),
+        ("f3", None, {}, False),
+        ("f3", None, {"f3_reverse_time": True}, True),
+        ("f3", "--f3-reverse-time", {}, True),
+        ("f3", "--no-f3-reverse-time", {"f3_reverse_time": True}, False),
+    ],
+)
+def test_training_resolves_time_convention(
+    tmp_path: Path, monkeypatch, backend: str, option: str | None,
+    source: dict | None, expected: bool,
+) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    seen = []
+    monkeypatch.setattr(train, "build_extractor", lambda config, device: seen.append(config.copy()))
+    monkeypatch.setattr(train, "_initialize_adapter", lambda *args: None)
+    args = _args(tmp_path, "run")
+    args.backend = backend
+    if option:
+        args.f3_reverse_time = _build_parser().parse_args(["train", option]).f3_reverse_time
+    if source is not None:
+        checkpoint = tmp_path / "source"
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(json.dumps(source))
+        args.init_checkpoint = str(checkpoint)
+    train.run_training(args)
+    config = json.loads((tmp_path / "run" / "config.json").read_text())
+    assert seen[0]["f3_reverse_time"] is expected
+    assert config["f3_reverse_time"] is expected
 
 
 def test_grounding_loss_compares_same_text_with_other_event() -> None:

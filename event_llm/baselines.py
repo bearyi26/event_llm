@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -165,6 +166,8 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
             preserve_aspect_ratio=config.get("f3_preserve_aspect_ratio", False),
             polarity_features=config.get("f3_polarity_features", False),
             reverse_time=config.get("f3_reverse_time", False),
+            center_sensor=config.get("f3_center_sensor", False),
+            sensor_size=tuple(config["f3_sensor_size"]) if config.get("f3_sensor_size") is not None else None,
         )
     if backend == "voxel":
         return VoxelFeatureExtractor(window_ms, max_windows, pool_size)
@@ -178,12 +181,20 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
 def load_finetuned_f3(
     extractor: FeatureExtractor, config: dict[str, Any], checkpoint: Path
 ) -> None:
-    if not config.get("f3_finetuned", False):
+    if not (config.get("f3_finetuned", False) or config.get("f3_adapted", False)):
         return
     if not isinstance(extractor, F3FeatureExtractor):
         raise ValueError("A fine-tuned F3 checkpoint requires the F3 backend")
-    state = torch.load(checkpoint / "f3.pt", map_location=extractor.device, weights_only=True)
+    state_file = checkpoint / "f3.pt"
+    identity = hashlib.sha256(state_file.read_bytes()).hexdigest()
+    expected = config.get("f3_checkpoint_sha256")
+    if expected and identity != expected:
+        raise ValueError("F3 checkpoint SHA-256 does not match configuration")
+    if config.get("f3_adapted", False) and not expected:
+        raise ValueError("Adapted F3 checkpoint is missing its SHA-256 identity")
+    state = torch.load(state_file, map_location=extractor.device, weights_only=True)
     extractor.model.load_state_dict(state, strict=True)
+    extractor.checkpoint_identity = identity
 
 
 def build_adapter(config: dict[str, Any]) -> nn.Module:
