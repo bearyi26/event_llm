@@ -4,6 +4,7 @@ import csv
 import json
 import math
 import random
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
@@ -31,6 +32,17 @@ class Example:
 class EventWindow:
     points: np.ndarray
     has_events: bool
+
+
+def event_class_id(event_data: str) -> str:
+    parts = PurePosixPath(event_data).parts
+    if parts and parts[0] == "event_npy":
+        parts = parts[1:]
+    if len(parts) != 2 or not re.fullmatch(r"n\d{8}", parts[0]):
+        return ""
+    if not parts[1].startswith(parts[0] + "_"):
+        return ""
+    return parts[0]
 
 
 def _clean_question(value: str) -> str:
@@ -306,34 +318,66 @@ def select_train_validation_examples(
     validation_count: int,
     validation_fraction: float = 0.05,
     seed: int = 42,
+    validation_data_root: Path | None = None,
 ) -> tuple[list[Example], list[Example], int]:
     if train_count <= 0 or validation_count < 0:
         raise ValueError("train_count must be positive and validation_count cannot be negative")
     if not 0 < validation_fraction < 1:
         raise ValueError("validation_fraction must be between 0 and 1")
 
+    if validation_data_root is not None:
+        _, validation, _ = select_train_validation_examples(
+            examples, test_examples, validation_data_root, 1, validation_count,
+            validation_fraction, seed,
+        )
+        excluded_ids = {example.id for example in (*test_examples, *validation)}
+        excluded_events = {
+            _validate_relative_event_path(example.event_data) for example in (*test_examples, *validation)
+        }
+        existence: dict[str, bool] = {}
+        candidates = []
+        missing_count = 0
+        for example in examples:
+            if (example.id in excluded_ids
+                    or _validate_relative_event_path(example.event_data) in excluded_events):
+                continue
+            if example.event_data not in existence:
+                existence[example.event_data] = resolve_event_path(data_root, example.event_data).is_file()
+            if existence[example.event_data]:
+                candidates.append(example)
+            else:
+                missing_count += 1
+        if len(candidates) < train_count:
+            raise ValueError(
+                f"Requested {train_count} training examples, but only {len(candidates)} "
+                "are available after excluding the fixed test and validation events"
+            )
+        random.Random(seed).shuffle(candidates)
+        return candidates[:train_count], validation, missing_count
+
     test_ids = {example.id for example in test_examples}
-    test_events = {example.event_data for example in test_examples}
-    existence: dict[str, bool] = {}
+    test_events = {_validate_relative_event_path(example.event_data) for example in test_examples}
+    existence: dict[PurePosixPath, bool] = {}
     candidates: list[Example] = []
     missing_count = 0
     for example in examples:
-        if example.id in test_ids or example.event_data in test_events:
+        event_path = _validate_relative_event_path(example.event_data)
+        if example.id in test_ids or event_path in test_events:
             continue
-        if example.event_data not in existence:
-            existence[example.event_data] = resolve_event_path(
+        if event_path not in existence:
+            existence[event_path] = resolve_event_path(
                 data_root,
                 example.event_data,
             ).is_file()
-        is_available = existence[example.event_data]
+        is_available = existence[event_path]
         if is_available:
             candidates.append(example)
         else:
             missing_count += 1
 
-    by_event: dict[str, list[Example]] = {}
+    by_event: dict[PurePosixPath, list[Example]] = {}
     for example in candidates:
-        by_event.setdefault(example.event_data, []).append(example)
+        by_event.setdefault(_validate_relative_event_path(example.event_data), []).append(example)
     event_paths = list(by_event)
     random.Random(seed).shuffle(event_paths)
     if len(event_paths) < 2 and validation_count:
@@ -345,8 +389,14 @@ def select_train_validation_examples(
         else 0
     )
     validation_events = set(event_paths[:validation_event_count])
-    train_pool = [example for example in candidates if example.event_data not in validation_events]
-    validation_pool = [example for example in candidates if example.event_data in validation_events]
+    train_pool = [
+        example for example in candidates
+        if _validate_relative_event_path(example.event_data) not in validation_events
+    ]
+    validation_pool = [
+        example for example in candidates
+        if _validate_relative_event_path(example.event_data) in validation_events
+    ]
 
     if len(train_pool) < train_count:
         raise ValueError(

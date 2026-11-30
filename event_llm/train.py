@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
+import re
 import time
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -12,9 +15,11 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from event_llm.data import (
     Example,
+    event_class_id,
     load_eventgpt_examples,
     read_reviewed_examples,
     select_train_validation_examples,
@@ -22,6 +27,7 @@ from event_llm.data import (
 from event_llm.baselines import build_adapter, build_extractor
 from event_llm.models import (
     FeatureCache,
+    GroundedEventAdapter,
     NemotronLanguageModel,
 )
 
@@ -61,20 +67,133 @@ def _batch_loss(
     language_model: NemotronLanguageModel,
     adapter: torch.nn.Module,
     mode: str,
+    grounding_loss_weight: float = 0.0,
+    grounding_margin: float = 0.1,
+    event_class_loss_weight: float = 0.0,
+    event_class_indices: dict[str, int] | None = None,
 ) -> torch.Tensor:
     items = [feature_cache.get(example) for example in examples]
+    features = torch.stack([item[0] for item in items])
+    masks = torch.stack([item[1] for item in items])
+    questions = [example.question for example in examples]
+    answers = [example.answer for example in examples]
     if len(examples) == 1:
         loss_fn = language_model.diffusion_loss if mode == "diffusion" else language_model.loss
-        return loss_fn(adapter, *items[0], examples[0].question, examples[0].answer)
-    if mode != "autoregressive":
+        loss = loss_fn(adapter, *items[0], questions[0], answers[0])
+    elif mode != "autoregressive":
         raise ValueError("Micro-batches larger than one require autoregressive mode")
-    return language_model.batch_loss(
-        adapter,
-        torch.stack([item[0] for item in items]),
-        torch.stack([item[1] for item in items]),
-        [example.question for example in examples],
-        [example.answer for example in examples],
+    elif not grounding_loss_weight:
+        loss = language_model.batch_loss(adapter, features, masks, questions, answers)
+    else:
+        def valid_pair(first: Example, second: Example) -> bool:
+            if first.event_data.removeprefix("event_npy/") == second.event_data.removeprefix("event_npy/"):
+                return False
+            if first.answer.strip().casefold() == second.answer.strip().casefold():
+                return False
+            class_id = event_class_id(first.event_data)
+            if class_id and class_id == event_class_id(second.event_data):
+                return False
+            if first.question.strip().casefold() == second.question.strip().casefold():
+                a = Counter(re.findall(r"\w+", first.answer.casefold()))
+                b = Counter(re.findall(r"\w+", second.answer.casefold()))
+                total = sum(a.values()) + sum(b.values())
+                if total and 2 * sum((a & b).values()) / total >= 0.8:
+                    return False
+            return True
+
+        valid = torch.tensor(
+            [
+                valid_pair(example, examples[i - 1])
+                for i, example in enumerate(examples)
+            ],
+            device=language_model.device,
+            dtype=torch.bool,
+        )
+        if not valid.any():
+            loss = language_model.batch_loss(adapter, features, masks, questions, answers)
+        else:
+            losses = language_model.batch_losses(
+                adapter,
+                features,
+                masks,
+                questions,
+                answers,
+                pair_event_roll=True,
+            )
+            matched, mismatched = losses.chunk(2)
+            ranking = F.relu(grounding_margin + matched[valid] - mismatched[valid]).mean()
+            loss = matched.mean() + grounding_loss_weight * ranking
+    if event_class_loss_weight:
+        if not isinstance(adapter, GroundedEventAdapter) or not event_class_indices:
+            raise ValueError("Event class loss requires a grounded adapter and class indices")
+        labels = [event_class_indices.get(event_class_id(example.event_data), -1) for example in examples]
+        targets = torch.tensor(labels, device=language_model.device, dtype=torch.long)
+        labeled = targets >= 0
+        if labeled.any():
+            logits = adapter.classify(
+                features.to(language_model.device), masks.to(language_model.device)
+            )
+            class_loss = F.cross_entropy(logits[labeled], targets[labeled], reduction="sum")
+            loss = loss + event_class_loss_weight * class_loss / len(examples)
+    return loss
+
+
+def _initialize_adapter(
+    adapter: torch.nn.Module, config: dict[str, Any], checkpoint: Path, test_hash: str
+) -> None:
+    source = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
+    keys = (
+        "lm_hidden_size", "max_windows",
+        "adapter_hidden_size", "attention_heads", "transformer_layers",
+        "backend", "f3_model", "window_ms", "lm_model", "mode",
     )
+    for key in keys:
+        if source.get(key) != config.get(key):
+            raise ValueError(f"Initial checkpoint {key} does not match the requested configuration")
+    if source.get("test_sha256") != test_hash:
+        raise ValueError("Initial checkpoint was not trained with the same fixed test set")
+    source_pool, target_pool = source["pool_size"], config["pool_size"]
+    resize_spatial = source_pool != target_pool
+    if resize_spatial and not config.get("resize_spatial_embeddings", False):
+        raise ValueError("Initial checkpoint pool_size differs; enable spatial embedding resizing")
+    source_polarity = source.get("f3_polarity_features", False)
+    target_polarity = config.get("f3_polarity_features", False)
+    expand_polarity = (
+        not source_polarity and target_polarity
+        and config["feature_dim"] == source["feature_dim"] + 2
+    )
+    if source["feature_dim"] != config["feature_dim"] and not expand_polarity:
+        raise ValueError("Initial checkpoint feature_dim does not match the requested configuration")
+    if source_polarity != target_polarity and not expand_polarity:
+        raise ValueError("Initial checkpoint polarity features do not match")
+    source_variant = source.get("adapter_variant", "standard")
+    target_variant = config.get("adapter_variant", "standard")
+    if source_variant != target_variant and (source_variant, target_variant) != ("standard", "grounded"):
+        raise ValueError("Incompatible initial and requested adapter variants")
+    source_classes = source.get("event_class_names", [])
+    target_classes = config.get("event_class_names", [])
+    if source_classes and source_classes != target_classes:
+        raise ValueError("Initial checkpoint event class vocabulary does not match")
+    state = torch.load(checkpoint / "adapter.pt", map_location="cpu", weights_only=True)
+    if resize_spatial:
+        hidden_size = config["adapter_hidden_size"]
+        for key, windows in (("spatial_embedding", 1), ("position_embedding", config["max_windows"])):
+            embedding = state[key].reshape(windows, source_pool, source_pool, hidden_size)
+            embedding = F.interpolate(
+                embedding.permute(0, 3, 1, 2), size=(target_pool, target_pool),
+                mode="bilinear", align_corners=False,
+            )
+            state[key] = embedding.permute(0, 2, 3, 1).reshape(1, windows * target_pool**2, hidden_size)
+    if expand_polarity:
+        for key in ("input_projection.weight", "visual_skip.weight"):
+            if key in state:
+                state[key] = F.pad(state[key], (0, 2))
+    missing, unexpected = adapter.load_state_dict(state, strict=False)
+    expected_missing = {"visual_skip.weight"} if source_variant != target_variant else set()
+    if target_classes and not source_classes:
+        expected_missing.update({"event_classifier.weight", "event_classifier.bias"})
+    if set(missing) != expected_missing or unexpected:
+        raise ValueError(f"Initial adapter has incompatible weights: missing={missing}, unexpected={unexpected}")
 
 
 def _log_progress(
@@ -150,6 +269,22 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("The diffusion comparison uses the F3 encoder")
     if args.mode == "diffusion" and args.micro_batch_size != 1:
         raise ValueError("Diffusion mode requires --micro-batch-size 1")
+    if not math.isfinite(args.grounding_loss_weight) or args.grounding_loss_weight < 0:
+        raise ValueError("grounding loss weight must be finite and non-negative")
+    if not math.isfinite(args.grounding_margin) or args.grounding_margin < 0:
+        raise ValueError("grounding margin must be finite and non-negative")
+    if not math.isfinite(args.event_class_loss_weight) or args.event_class_loss_weight < 0:
+        raise ValueError("event class loss weight must be finite and non-negative")
+    if args.grounding_loss_weight and (args.mode != "autoregressive" or args.micro_batch_size < 2):
+        raise ValueError("Grounding loss requires autoregressive mode and micro-batch-size at least 2")
+    if args.adapter_variant != "standard" and args.backend != "f3":
+        raise ValueError("The grounded adapter variant requires the F3 backend")
+    if args.backend != "f3" and (args.f3_preserve_aspect_ratio or args.f3_polarity_features):
+        raise ValueError("F3 preprocessing options require the F3 backend")
+    if args.resize_spatial_embeddings and (args.backend != "f3" or not args.init_checkpoint):
+        raise ValueError("Spatial embedding resizing requires an initial F3 checkpoint")
+    if args.event_class_loss_weight and (args.adapter_variant != "grounded" or args.mode != "autoregressive"):
+        raise ValueError("Event class loss requires the grounded adapter in autoregressive mode")
     _set_seed(args.seed)
     data_root = Path(args.data_root)
     annotation_file = Path(args.annotations)
@@ -174,6 +309,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             validation_count=args.validation_limit,
             validation_fraction=args.validation_fraction,
             seed=args.seed,
+            validation_data_root=Path(args.validation_data_root) if args.validation_data_root else None,
         )
     if world_size > 1:
         shared_split = [split]
@@ -202,6 +338,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "window_ms": args.window_ms,
         "max_windows": args.max_windows,
         "pool_size": args.pool_size,
+        "f3_preserve_aspect_ratio": args.f3_preserve_aspect_ratio,
+        "f3_polarity_features": args.f3_polarity_features,
     }
     extractor = build_extractor(extractor_config, device)
     feature_cache = FeatureCache(
@@ -210,9 +348,33 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         Path(args.cache_dir),
         enabled=not args.no_feature_cache,
     )
+    validation_cache = feature_cache
+    if args.validation_data_root:
+        validation_cache = FeatureCache(
+            extractor,
+            Path(args.validation_data_root),
+            Path(args.cache_dir),
+            enabled=not args.no_feature_cache,
+        )
     language_model = NemotronLanguageModel(args.lm_model, device=device)
 
     first_features, _ = feature_cache.get(train_examples[0])
+    if args.event_class_loss_weight:
+        event_class_names = sorted({event_class_id(example.event_data) for example in train_examples} - {""})
+    elif args.init_checkpoint:
+        source_config = json.loads(
+            (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
+        )
+        event_class_names = source_config.get("event_class_names", [])
+    else:
+        event_class_names = []
+    if args.event_class_loss_weight and len(event_class_names) < 2:
+        raise ValueError("Event class loss requires at least two labeled training classes")
+    event_class_indices = {name: index for index, name in enumerate(event_class_names)}
+    if args.event_class_loss_weight and rank == 0:
+        labeled = sum(bool(event_class_id(example.event_data)) for example in train_examples)
+        print(f"Event class supervision: {labeled}/{len(train_examples)} examples, "
+              f"{len(event_class_names)} classes", flush=True)
     adapter_config = {
         "feature_dim": int(first_features.shape[-1]),
         "lm_hidden_size": language_model.hidden_size,
@@ -221,16 +383,28 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "adapter_hidden_size": args.adapter_hidden_size,
         "attention_heads": args.attention_heads,
         "transformer_layers": args.transformer_layers,
+        "adapter_variant": args.adapter_variant,
+        "event_class_names": event_class_names,
     }
     adapter = build_adapter({**extractor_config, **adapter_config}).to(device)
-    if world_size > 1:
-        for parameter in adapter.parameters():
-            dist.broadcast(parameter.data, src=0)
-    optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.learning_rate)
     default_dir = f"runs/{args.backend}_nemotron"
     if args.mode == "diffusion":
         default_dir += "_diffusion"
     output_dir = Path(args.output_dir or default_dir)
+    if args.init_checkpoint:
+        if Path(args.init_checkpoint).resolve() == output_dir.resolve():
+            raise ValueError("Use a different output directory from the initial checkpoint")
+        _initialize_adapter(
+            adapter,
+            {**extractor_config, **adapter_config, "lm_model": args.lm_model, "mode": args.mode,
+             "resize_spatial_embeddings": args.resize_spatial_embeddings},
+            Path(args.init_checkpoint),
+            hashlib.sha256(test_file.read_bytes()).hexdigest(),
+        )
+    if world_size > 1:
+        for parameter in adapter.parameters():
+            dist.broadcast(parameter.data, src=0)
+    optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.learning_rate)
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_file = output_dir / "train_metrics.jsonl"
     progress_file = output_dir / "progress.jsonl"
@@ -243,10 +417,16 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "train_limit": args.train_limit,
         "validation_limit": args.validation_limit,
         "validation_fraction": args.validation_fraction,
+        "validation_data_root": args.validation_data_root,
         "epochs": args.epochs,
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "micro_batch_size": args.micro_batch_size,
         "learning_rate": args.learning_rate,
+        "grounding_loss_weight": args.grounding_loss_weight,
+        "grounding_margin": args.grounding_margin,
+        "event_class_loss_weight": args.event_class_loss_weight,
+        "init_checkpoint": args.init_checkpoint,
+        "resize_spatial_embeddings": args.resize_spatial_embeddings,
         "max_grad_norm": args.max_grad_norm,
         "mode": args.mode,
         "world_size": world_size,
@@ -278,7 +458,11 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 local_group = group[rank::world_size]
                 for batch_start in range(0, len(local_group), args.micro_batch_size):
                     batch = local_group[batch_start:batch_start + args.micro_batch_size]
-                    loss = _batch_loss(batch, feature_cache, language_model, adapter, args.mode)
+                    loss = _batch_loss(
+                        batch, feature_cache, language_model, adapter, args.mode,
+                        args.grounding_loss_weight, args.grounding_margin,
+                        args.event_class_loss_weight, event_class_indices,
+                    )
                     (loss * (len(batch) / len(group))).backward()
                     train_losses.extend([float(loss.detach().item())] * len(batch))
                 if world_size > 1:
@@ -315,7 +499,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         group = validation_examples[start:start + validation_group_size]
                         batch = group[rank::world_size]
                         if batch:
-                            loss = _batch_loss(batch, feature_cache, language_model, adapter, args.mode)
+                            loss = _batch_loss(batch, validation_cache, language_model, adapter, args.mode)
                             validation_losses.extend([float(loss.item())] * len(batch))
                         completed = start + len(group)
                         step = start // validation_group_size + 1

@@ -133,6 +133,27 @@ def test_train_validation_split_does_not_overlap_test_event(tmp_path: Path) -> N
     assert not ({row.event_data for row in train} & {row.event_data for row in validation})
 
 
+def test_split_treats_prefixed_paths_as_the_same_event(tmp_path: Path) -> None:
+    data_root = tmp_path / "datasets"
+    examples = _write_annotations(tmp_path / "annotations.json", count=12)
+    for example in examples:
+        _write_event_file(data_root / "event_npy" / example.event_data)
+    examples += [
+        Example(f"alias-{index}", f"event_npy/{example.event_data}", "q", "a")
+        for index, example in enumerate(examples)
+    ]
+
+    train, validation, _ = select_train_validation_examples(
+        examples, [examples[0]], data_root, 12, 4,
+        validation_fraction=0.25, seed=3,
+    )
+    normalize = lambda example: example.event_data.removeprefix("event_npy/")
+    train_events = {normalize(example) for example in train}
+    validation_events = {normalize(example) for example in validation}
+    assert not train_events & validation_events
+    assert normalize(examples[0]) not in train_events | validation_events
+
+
 def test_training_sizes_use_nested_subsets_and_fixed_validation(tmp_path: Path) -> None:
     data_root = tmp_path / "datasets"
     examples = _write_annotations(tmp_path / "annotations.json", count=30)
@@ -149,6 +170,35 @@ def test_training_sizes_use_nested_subsets_and_fixed_validation(tmp_path: Path) 
     large_train, large_validation, _ = split(12)
     assert small_train == large_train[:4]
     assert small_validation == large_validation
+
+
+def test_expanded_data_keeps_snapshot_validation_and_excludes_its_events(tmp_path: Path) -> None:
+    snapshot, full = tmp_path / "snapshot", tmp_path / "full"
+    examples = _write_annotations(tmp_path / "annotations.json", count=30)
+    for example in examples:
+        _write_event_file(full / "event_npy" / example.event_data)
+    for example in examples[:15]:
+        _write_event_file(snapshot / "event_npy" / example.event_data)
+    test = [examples[0]]
+    _, fixed_validation, _ = select_train_validation_examples(
+        examples, test, snapshot, 4, 3, validation_fraction=0.25, seed=3,
+    )
+    alias = Example("alias", f"event_npy/{test[0].event_data}", "q", "a")
+    expanded_examples = examples + [alias]
+    small, validation, missing = select_train_validation_examples(
+        expanded_examples, test, full, 8, 3, validation_fraction=0.25, seed=3,
+        validation_data_root=snapshot,
+    )
+    large, validation_again, _ = select_train_validation_examples(
+        expanded_examples, test, full, 20, 3, validation_fraction=0.25, seed=3,
+        validation_data_root=snapshot,
+    )
+    assert validation == validation_again == fixed_validation
+    assert small == large[:8]
+    assert not {e.event_data for e in large} & {e.event_data for e in validation + test}
+    assert alias not in large
+    assert missing == 0
+    assert any(e not in examples[:15] for e in large)
 
 
 def test_voxelizes_event_time_and_polarity(tmp_path: Path) -> None:

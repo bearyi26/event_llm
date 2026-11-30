@@ -1,11 +1,12 @@
 import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from event_llm import train
 from event_llm.cli import _build_parser
-from event_llm.data import Example
+from event_llm.data import Example, event_class_id
 
 
 class Cache:
@@ -95,3 +96,192 @@ def test_training_logs_batched_and_uneven_progress(tmp_path: Path, monkeypatch) 
     distributed_state = torch.load(distributed / "adapter.pt", weights_only=True)
     for key in single_state:
         assert torch.allclose(single_state[key], distributed_state[key], atol=1e-6)
+
+
+def test_grounding_loss_compares_same_text_with_other_event() -> None:
+    examples = [
+        Example("0", "a.npy", "q0", "a0"),
+        Example("1", "b.npy", "q1", "a1"),
+        Example("2", "b.npy", "q2", "a2"),
+    ]
+
+    class Model:
+        device = torch.device("cpu")
+
+        def batch_losses(self, adapter, features, masks, questions, answers, pair_event_roll=False):
+            assert features.flatten().tolist() == [1, 2, 3]
+            assert questions == ["q0", "q1", "q2"]
+            assert pair_event_roll
+            return torch.tensor([1.0, 2.0, 3.0, 0.9, 2.2, 0.0])
+
+    loss = train._batch_loss(examples, Cache(), Model(), None, "autoregressive", 0.5, 0.2)
+    # The third pair uses the same event twice and is excluded from ranking.
+    assert loss.item() == pytest.approx(2.0 + 0.5 * (0.3 / 2))
+
+
+def test_grounding_loss_skips_identical_answers() -> None:
+    examples = [
+        Example("0", "a.npy", "q", "Same answer."),
+        Example("1", "b.npy", "q", "same answer."),
+    ]
+
+    class Model:
+        device = torch.device("cpu")
+
+        def batch_loss(self, *args):
+            return torch.tensor(1.0)
+
+    assert train._batch_loss(examples, Cache(), Model(), None, "autoregressive", 0.5).item() == 1
+
+
+@pytest.mark.parametrize("examples", [
+    [
+        Example("0", "n00000001/n00000001_1.npy", "q", "first"),
+        Example("1", "n00000001/n00000001_2.npy", "q", "second"),
+    ],
+    [
+        Example("0", "a.npy", "q", "There is a dog on the grass"),
+        Example("1", "b.npy", "q", "There is a dog in the grass"),
+    ],
+])
+def test_grounding_loss_excludes_likely_false_negatives(examples) -> None:
+    class Model:
+        device = torch.device("cpu")
+
+        def batch_loss(self, *args):
+            return torch.tensor(1.0)
+
+    assert train._batch_loss(examples, Cache(), Model(), None, "autoregressive", 0.5).item() == 1
+
+
+def test_event_class_loss_trains_head_and_ignores_unlabeled_examples() -> None:
+    from event_llm.models import GroundedEventAdapter
+
+    examples = [
+        Example("0", "n00000001/n00000001_1.npy", "q", "a"),
+        Example("1", "other/other_1.npy", "q", "a"),
+    ]
+
+    class FeatureCache:
+        def get(self, example):
+            return torch.randn(1, 2, 2, 4), torch.tensor([True])
+
+    class Model:
+        device = torch.device("cpu")
+
+        def batch_loss(self, *args):
+            return torch.tensor(0.0)
+
+    adapter = GroundedEventAdapter(
+        feature_dim=4, lm_hidden_size=12, max_windows=1, pool_size=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_event_classes=2,
+    )
+    loss = train._batch_loss(
+        examples, FeatureCache(), Model(), adapter, "autoregressive",
+        event_class_loss_weight=0.1, event_class_indices={"n00000001": 0, "n00000002": 1},
+    )
+    assert loss.item() > 0
+    loss.backward()
+    assert adapter.event_classifier.weight.grad.abs().sum() > 0
+    assert adapter.visual_skip.weight.grad.abs().sum() > 0
+    assert event_class_id("event_npy/n00000001/n00000001_1.npy") == "n00000001"
+    assert event_class_id("n00000001/n00000002_1.npy") == ""
+
+
+def test_initialize_standard_checkpoint_as_grounded(tmp_path: Path) -> None:
+    from event_llm.models import EventAdapter, GroundedEventAdapter
+
+    config = {
+        "feature_dim": 4, "lm_hidden_size": 12, "max_windows": 2, "pool_size": 2,
+        "adapter_hidden_size": 16, "attention_heads": 4, "transformer_layers": 1,
+        "backend": "f3", "f3_model": "f3", "window_ms": 20,
+        "lm_model": "lm", "mode": "autoregressive", "test_sha256": "same",
+    }
+    keys = ("feature_dim", "lm_hidden_size", "max_windows", "pool_size",
+            "adapter_hidden_size", "attention_heads", "transformer_layers")
+    adapter_args = {key: config[key] for key in keys}
+    original = EventAdapter(**adapter_args)
+    target = GroundedEventAdapter(**adapter_args)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(original.state_dict(), tmp_path / "adapter.pt")
+    train._initialize_adapter(target, {**config, "adapter_variant": "grounded"}, tmp_path, "same")
+    assert torch.equal(target.input_projection.weight, original.input_projection.weight)
+    assert torch.count_nonzero(target.visual_skip.weight) == 0
+    classified = GroundedEventAdapter(**adapter_args, num_event_classes=2)
+    train._initialize_adapter(
+        classified, {**config, "adapter_variant": "grounded",
+                     "event_class_names": ["n00000001", "n00000002"]}, tmp_path, "same",
+    )
+    assert torch.equal(classified.input_projection.weight, original.input_projection.weight)
+    with pytest.raises(ValueError, match="same fixed test"):
+        train._initialize_adapter(target, config, tmp_path, "different")
+
+
+@pytest.mark.parametrize("grounded", [False, True])
+def test_initialize_adapter_with_new_polarity_channels(tmp_path: Path, grounded: bool) -> None:
+    from event_llm.models import EventAdapter, GroundedEventAdapter
+
+    config = {
+        "feature_dim": 4, "lm_hidden_size": 12, "max_windows": 1, "pool_size": 2,
+        "adapter_hidden_size": 16, "attention_heads": 4, "transformer_layers": 1,
+        "backend": "f3", "f3_model": "f3", "window_ms": 20,
+        "lm_model": "lm", "mode": "autoregressive", "test_sha256": "same",
+        "adapter_variant": "grounded" if grounded else "standard",
+    }
+    keys = ("feature_dim", "lm_hidden_size", "max_windows", "pool_size",
+            "adapter_hidden_size", "attention_heads", "transformer_layers")
+    args = {key: config[key] for key in keys}
+    cls = GroundedEventAdapter if grounded else EventAdapter
+    original = cls(**args).eval()
+    if grounded:
+        torch.nn.init.normal_(original.visual_skip.weight)
+    target_args = {**args, "feature_dim": 6}
+    if grounded:
+        target_args["polarity_channels"] = 2
+    target = cls(**target_args).eval()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(original.state_dict(), tmp_path / "adapter.pt")
+    train._initialize_adapter(
+        target, {**config, "feature_dim": 6, "f3_polarity_features": True}, tmp_path, "same",
+    )
+    features = torch.randn(1, 1, 2, 2, 4)
+    extended = torch.cat((features, torch.rand(1, 1, 2, 2, 2)), dim=-1)
+    mask = torch.tensor([[True]])
+    assert torch.allclose(original(features, mask)[0], target(extended, mask)[0], atol=1e-6)
+    assert torch.count_nonzero(target.input_projection.weight[:, -2:]) == 0
+    target(extended, mask)[0].square().mean().backward()
+    assert target.input_projection.weight.grad[:, -2:].abs().sum() > 0
+
+
+def test_initialize_adapter_with_resized_spatial_embeddings(tmp_path: Path) -> None:
+    from event_llm.models import EventAdapter
+
+    config = {
+        "feature_dim": 4, "lm_hidden_size": 12, "max_windows": 2, "pool_size": 2,
+        "adapter_hidden_size": 16, "attention_heads": 4, "transformer_layers": 1,
+        "backend": "f3", "f3_model": "f3", "window_ms": 20,
+        "lm_model": "lm", "mode": "autoregressive", "test_sha256": "same",
+    }
+    keys = ("feature_dim", "lm_hidden_size", "max_windows", "pool_size",
+            "adapter_hidden_size", "attention_heads", "transformer_layers")
+    args = {key: config[key] for key in keys}
+    original = EventAdapter(**args).eval()
+    target = EventAdapter(**{**args, "pool_size": 4}).eval()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(original.state_dict(), tmp_path / "adapter.pt")
+    target_config = {**config, "pool_size": 4}
+    with pytest.raises(ValueError, match="pool_size"):
+        train._initialize_adapter(target, target_config, tmp_path, "same")
+    train._initialize_adapter(
+        target, {**target_config, "resize_spatial_embeddings": True}, tmp_path, "same",
+    )
+    expected = torch.nn.functional.interpolate(
+        original.spatial_embedding.reshape(1, 2, 2, 16).permute(0, 3, 1, 2),
+        size=(4, 4), mode="bilinear", align_corners=False,
+    ).permute(0, 2, 3, 1).reshape(1, 16, 16)
+    assert torch.allclose(target.spatial_embedding, expected)
+    assert target.position_embedding.shape == (1, 32, 16)
+    output, mask = target(torch.randn(1, 2, 4, 4, 4), torch.tensor([[True, False]]))
+    assert output.shape == (1, 32, 12)
+    assert mask.sum() == 16

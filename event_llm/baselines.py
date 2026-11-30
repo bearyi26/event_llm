@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from event_llm.data import load_event_stream, make_event_windows
-from event_llm.models import EventAdapter, F3FeatureExtractor, FeatureExtractor
+from event_llm.models import EventAdapter, F3FeatureExtractor, FeatureExtractor, GroundedEventAdapter
 
 
 DEFAULT_CLIP_MODEL = "openai/clip-vit-large-patch14-336"
@@ -161,7 +161,9 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
     pool_size = config["pool_size"]
     if backend == "f3":
         return F3FeatureExtractor(
-            device, config["f3_model"], window_ms, max_windows, pool_size
+            device, config["f3_model"], window_ms, max_windows, pool_size,
+            preserve_aspect_ratio=config.get("f3_preserve_aspect_ratio", False),
+            polarity_features=config.get("f3_polarity_features", False),
         )
     if backend == "voxel":
         return VoxelFeatureExtractor(window_ms, max_windows, pool_size)
@@ -180,7 +182,15 @@ def build_adapter(config: dict[str, Any]) -> nn.Module:
     )
     adapter_config = {key: config[key] for key in keys}
     if backend == "f3":
-        return EventAdapter(**adapter_config)
+        variant = config.get("adapter_variant", "standard")
+        if variant == "standard":
+            return EventAdapter(**adapter_config)
+        if variant == "grounded":
+            return GroundedEventAdapter(
+                **adapter_config, num_event_classes=len(config.get("event_class_names", [])),
+                polarity_channels=2 if config.get("f3_polarity_features", False) else 0,
+            )
+        raise ValueError(f"Unknown F3 adapter variant: {variant!r}")
     if backend == "voxel":
         return VoxelAdapter(**adapter_config)
     if backend == "clip":

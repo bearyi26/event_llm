@@ -36,12 +36,16 @@ class F3FeatureExtractor:
         window_ms: int = 20,
         max_windows: int = 5,
         pool_size: int = 8,
+        preserve_aspect_ratio: bool = False,
+        polarity_features: bool = False,
     ) -> None:
         self.device = device
         self.model_name = model_name
         self.window_ms = window_ms
         self.max_windows = max_windows
         self.pool_size = pool_size
+        self.preserve_aspect_ratio = preserve_aspect_ratio
+        self.polarity_features = polarity_features
         # F3 creates unregistered tensors on the current CUDA device at initialization.
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
             model = torch.hub.load(
@@ -77,7 +81,14 @@ class F3FeatureExtractor:
             for index, window in enumerate(windows):
                 if not window.has_events:
                     continue
-                points = torch.from_numpy(window.points).to(self.device)
+                points_array = window.points.copy() if self.preserve_aspect_ratio else window.points
+                if self.preserve_aspect_ratio:
+                    width = int(event_data["x"].max()) + 1
+                    height = int(event_data["y"].max()) + 1
+                    ratio = (width / height) / (self.model.w / self.model.h)
+                    axis, scale = (0, ratio) if ratio <= 1 else (1, 1 / ratio)
+                    points_array[:, axis] = points_array[:, axis] * scale + (1 - scale) / 2
+                points = torch.from_numpy(points_array).to(self.device)
                 event_counts = torch.tensor(
                     [points.shape[0]],
                     dtype=torch.long,
@@ -99,6 +110,16 @@ class F3FeatureExtractor:
                     spatial,
                     (self.pool_size, self.pool_size),
                 )[0].permute(1, 2, 0)
+                if self.polarity_features:
+                    x = np.minimum((points_array[:, 0] * self.pool_size).astype(np.int64), self.pool_size - 1)
+                    y = np.minimum((points_array[:, 1] * self.pool_size).astype(np.int64), self.pool_size - 1)
+                    polarity = points_array[:, 3].astype(np.int64)
+                    indices = (x * self.pool_size + y) * 2 + polarity
+                    counts = np.bincount(indices, minlength=self.pool_size * self.pool_size * 2)
+                    counts = counts.reshape(self.pool_size, self.pool_size, 2)
+                    counts = np.log1p(counts) / np.log1p(len(points_array))
+                    polarity_grid = torch.from_numpy(counts).to(device=pooled.device, dtype=pooled.dtype)
+                    pooled = torch.cat((pooled, polarity_grid), dim=-1)
                 feature_dim = pooled.shape[-1]
                 feature_rows[index] = pooled.cpu().to(torch.float16)
 
@@ -136,18 +157,21 @@ class FeatureCache:
 
     def _cache_path(self, example: Example, event_file: Path) -> Path:
         stat = event_file.stat()
-        cache_identity = "|".join(
-            (
-                "single-window-clamped-v1",
-                example.event_data,
-                self.extractor.model_name,
-                str(self.extractor.window_ms),
-                str(self.extractor.max_windows),
-                str(self.extractor.pool_size),
-                str(stat.st_size),
-                str(stat.st_mtime_ns),
-            )
-        )
+        identity = [
+            "single-window-clamped-v1",
+            example.event_data,
+            self.extractor.model_name,
+            str(self.extractor.window_ms),
+            str(self.extractor.max_windows),
+            str(self.extractor.pool_size),
+            str(stat.st_size),
+            str(stat.st_mtime_ns),
+        ]
+        if getattr(self.extractor, "preserve_aspect_ratio", False):
+            identity.append("preserve-aspect-ratio-v1")
+        if getattr(self.extractor, "polarity_features", False):
+            identity.append("polarity-counts-v1")
+        cache_identity = "|".join(identity)
         digest = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()
         return self.cache_dir / f"{digest}.pt"
 
@@ -246,6 +270,40 @@ class EventAdapter(nn.Module):
         projected = self.output_projection(tokens)
         projected = projected.masked_fill(~token_mask.unsqueeze(-1), 0)
         return projected, token_mask
+
+
+class GroundedEventAdapter(EventAdapter):
+    def __init__(
+        self, feature_dim: int, lm_hidden_size: int, num_event_classes: int = 0,
+        polarity_channels: int = 0, **kwargs: int
+    ) -> None:
+        super().__init__(feature_dim=feature_dim, lm_hidden_size=lm_hidden_size, **kwargs)
+        if polarity_channels not in (0, 2) or feature_dim <= polarity_channels:
+            raise ValueError("Invalid polarity feature dimensions")
+        self.polarity_channels = polarity_channels
+        self.visual_skip = nn.Linear(feature_dim, lm_hidden_size, bias=False)
+        nn.init.zeros_(self.visual_skip.weight)
+        self.event_classifier = (
+            nn.Linear(lm_hidden_size, num_event_classes) if num_event_classes else None
+        )
+
+    def forward(
+        self, features: torch.Tensor, window_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        projected, token_mask = super().forward(features, window_mask)
+        f3_dim = features.shape[-1] - self.polarity_channels
+        normalized = F.layer_norm(features[..., :f3_dim].float(), (f3_dim,))
+        if self.polarity_channels:
+            normalized = torch.cat((normalized, features[..., f3_dim:].float()), dim=-1)
+        visual_skip = self.visual_skip(normalized.reshape(features.shape[0], -1, features.shape[-1]))
+        return (projected + visual_skip).masked_fill(~token_mask.unsqueeze(-1), 0), token_mask
+
+    def classify(self, features: torch.Tensor, window_mask: torch.Tensor) -> torch.Tensor:
+        if self.event_classifier is None:
+            raise ValueError("This adapter has no event classifier")
+        embeddings, mask = self(features, window_mask)
+        pooled = embeddings.sum(dim=1) / mask.sum(dim=1, keepdim=True).clamp_min(1)
+        return self.event_classifier(pooled)
 
 
 class NemotronLanguageModel:
@@ -407,17 +465,35 @@ class NemotronLanguageModel:
         questions: list[str],
         answers: list[str],
     ) -> torch.Tensor:
+        return self.batch_losses(adapter, features, window_mask, questions, answers).mean()
+
+    def batch_losses(
+        self,
+        adapter: nn.Module,
+        features: torch.Tensor,
+        window_mask: torch.Tensor,
+        questions: list[str],
+        answers: list[str],
+        pair_event_roll: bool = False,
+    ) -> torch.Tensor:
         if not questions or len(questions) != len(answers) or features.shape[0] != len(questions):
             raise ValueError("Batch features, questions, and answers must have the same nonzero length")
         if window_mask.shape[0] != len(questions):
             raise ValueError("Batch window masks must match the number of questions")
+        if len(questions) == 1 and pair_event_roll:
+            raise ValueError("Paired event losses require at least two examples")
         if len(questions) == 1:
-            return self.loss(adapter, features[0], window_mask[0], questions[0], answers[0])
+            return self.loss(adapter, features[0], window_mask[0], questions[0], answers[0]).unsqueeze(0)
 
         self._use_causal_attention()
         event_embeddings, event_mask = adapter(
             features.to(self.device, dtype=torch.float32), window_mask.to(self.device)
         )
+        if pair_event_roll:
+            event_embeddings = torch.cat((event_embeddings, event_embeddings.roll(1, dims=0)))
+            event_mask = torch.cat((event_mask, event_mask.roll(1, dims=0)))
+            questions = questions + questions
+            answers = answers + answers
         event_embeddings = event_embeddings.to(self.dtype)
         embedding_layer = self.model.get_input_embeddings()
         embeddings, masks, labels = [], [], []
@@ -451,7 +527,7 @@ class NemotronLanguageModel:
         sample_ids = answer_positions.nonzero(as_tuple=True)[0]
         sample_losses = torch.zeros(len(questions), device=self.device, dtype=token_losses.dtype)
         sample_losses = sample_losses.scatter_add(0, sample_ids, token_losses)
-        return (sample_losses / answer_positions.sum(dim=1)).mean()
+        return sample_losses / answer_positions.sum(dim=1)
 
     def diffusion_loss(
         self,

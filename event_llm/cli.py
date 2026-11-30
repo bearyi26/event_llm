@@ -124,6 +124,10 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--train-limit", type=int, default=20_000)
     train.add_argument("--validation-limit", type=int, default=1_000)
     train.add_argument("--validation-fraction", type=float, default=0.05)
+    train.add_argument(
+        "--validation-data-root", default=None,
+        help="Reconstruct validation from this fixed snapshot while training from --data-root",
+    )
     train.add_argument("--epochs", type=int, default=1)
     train.add_argument("--mode", choices=("autoregressive", "diffusion"), default="autoregressive")
     train.add_argument("--backend", choices=("f3", "clip", "voxel"), default="f3")
@@ -146,6 +150,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Use all torchrun ranks for data-parallel training",
     )
     train.add_argument("--f3-model", default="1280x720x20_patchff_ds1_small")
+    train.add_argument("--f3-preserve-aspect-ratio", action="store_true")
+    train.add_argument("--f3-polarity-features", action="store_true")
     train.add_argument("--lm-model", default="nvidia/Nemotron-Labs-Diffusion-3B")
     train.add_argument("--window-ms", type=int, default=20)
     train.add_argument("--max-windows", type=int, default=5)
@@ -153,6 +159,15 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--adapter-hidden-size", type=int, default=512)
     train.add_argument("--attention-heads", type=int, default=8)
     train.add_argument("--transformer-layers", type=int, default=2)
+    train.add_argument("--adapter-variant", choices=("standard", "grounded"), default="standard")
+    train.add_argument("--init-checkpoint", default=None, help="Initialize adapter weights from a checkpoint")
+    train.add_argument(
+        "--resize-spatial-embeddings", action="store_true",
+        help="Interpolate F3 adapter spatial embeddings when warm-starting with a different pool size",
+    )
+    train.add_argument("--grounding-loss-weight", type=float, default=0.0)
+    train.add_argument("--grounding-margin", type=float, default=0.1)
+    train.add_argument("--event-class-loss-weight", type=float, default=0.0)
     train.add_argument("--cache-dir", default="cache/f3")
     train.add_argument("--no-feature-cache", action="store_true")
     train.add_argument("--output-dir", default=None)

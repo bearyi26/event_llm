@@ -2,11 +2,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 import copy
+import numpy as np
 from types import SimpleNamespace
 from transformers.tokenization_utils_base import BatchEncoding
 
 from event_llm.baselines import CLIPAdapter, VoxelAdapter
-from event_llm.models import EventAdapter, F3FeatureExtractor, NemotronLanguageModel
+from event_llm.models import EventAdapter, F3FeatureExtractor, FeatureCache, GroundedEventAdapter, NemotronLanguageModel
+from event_llm.data import Example
 
 
 def test_event_adapter_projects_features_and_masks_empty_windows() -> None:
@@ -44,6 +46,27 @@ def test_event_adapter_rejects_mismatched_window_shapes() -> None:
         adapter(torch.randn(1, 1, 2, 2, 4), torch.tensor([[True]]))
 
 
+def test_grounded_adapter_starts_as_standard_and_learns_visual_skip() -> None:
+    config = dict(feature_dim=4, lm_hidden_size=12, max_windows=2, pool_size=2,
+                  adapter_hidden_size=16, attention_heads=4, transformer_layers=1)
+    original = EventAdapter(**config).eval()
+    grounded = GroundedEventAdapter(**config).eval()
+    missing, unexpected = grounded.load_state_dict(original.state_dict(), strict=False)
+    assert missing == ["visual_skip.weight"]
+    assert not unexpected
+    features = torch.randn(1, 2, 2, 2, 4)
+    mask = torch.tensor([[True, False]])
+    expected, expected_mask = original(features, mask)
+    actual, actual_mask = grounded(features, mask)
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual_mask, expected_mask)
+    actual.sum().backward()
+    assert grounded.visual_skip.weight.grad.abs().sum() > 0
+    with torch.no_grad():
+        grounded.visual_skip.weight.fill_(0.1)
+    assert torch.count_nonzero(grounded(features, mask)[0][:, 4:]) == 0
+
+
 def test_f3_loads_compiled_checkpoint_and_uses_clamped_single_window_mode(monkeypatch) -> None:
     original = torch.nn.Linear(1, 1)
     original.multi_hash_encoder = torch.nn.Module()
@@ -59,6 +82,54 @@ def test_f3_loads_compiled_checkpoint_and_uses_clamped_single_window_mode(monkey
     extractor = F3FeatureExtractor(torch.device("cpu"))
     assert extractor.model is original
     assert not original.weight.requires_grad
+
+
+def test_f3_aspect_and_polarity_features_preserve_orientation(tmp_path) -> None:
+    class Model:
+        w, h = 8, 4
+
+        def __call__(self, points, counts):
+            self.points = points.clone()
+            return None, torch.ones(1, self.w, self.h, 2)
+
+    event_file = tmp_path / "event.npy"
+    events = {
+        "x": np.array([0, 3]), "y": np.array([0, 3]),
+        "t": np.array([0, 10_000]), "p": np.array([0, 1]),
+    }
+    np.save(event_file, events)
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.model = Model()
+    extractor.device = torch.device("cpu")
+    extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 2, 4
+    extractor.preserve_aspect_ratio, extractor.polarity_features = True, True
+    features, mask = extractor.extract(event_file)
+    assert mask.tolist() == [True, False]
+    assert features.shape == (2, 4, 4, 4)
+    assert extractor.model.points[:, 0].tolist() == pytest.approx([0.25, 0.625])
+    assert extractor.model.points[:, 1].tolist() == pytest.approx([0, 0.75])
+    assert features[0, 1, 0, 2] > 0
+    assert features[0, 2, 3, 3] > 0
+    events["p"] = 1 - events["p"]
+    np.save(event_file, events)
+    flipped, _ = extractor.extract(event_file)
+    assert torch.equal(features[..., :2], flipped[..., :2])
+    assert torch.equal(features[..., 2], flipped[..., 3])
+    assert torch.equal(features[..., 3], flipped[..., 2])
+
+
+def test_f3_feature_cache_separates_preprocessing_options(tmp_path) -> None:
+    file = tmp_path / "event.npy"
+    file.touch()
+    example = Example("id", "event.npy", "q", "a")
+    base = dict(model_name="f3", window_ms=20, max_windows=5, pool_size=8)
+    paths = [
+        FeatureCache(SimpleNamespace(**base, preserve_aspect_ratio=a, polarity_features=p), tmp_path, tmp_path)
+        ._cache_path(example, file)
+        for a, p in ((False, False), (True, False), (False, True), (True, True))
+    ]
+    assert len(set(paths)) == 4
+    assert paths[0] == FeatureCache(SimpleNamespace(**base), tmp_path, tmp_path)._cache_path(example, file)
 
 
 def test_prompt_accepts_transformers_batch_encoding() -> None:
@@ -134,15 +205,50 @@ def test_micro_batch_matches_mean_individual_losses_and_gradients() -> None:
     masks = torch.tensor([[True, False], [True, True]])
     questions, answers = ["short", "long"], ["long", "short"]
     batch_loss = lm.batch_loss(batch_adapter, features, masks, questions, answers)
-    single_loss = torch.stack([
+    individual_losses = torch.stack([
         lm.loss(single_adapter, features[i], masks[i], questions[i], answers[i])
         for i in range(2)
-    ]).mean()
+    ])
+    assert torch.allclose(
+        lm.batch_losses(batch_adapter, features, masks, questions, answers),
+        individual_losses, atol=1e-6,
+    )
+    single_loss = individual_losses.mean()
     batch_loss.backward()
     single_loss.backward()
     assert torch.allclose(batch_loss, single_loss, atol=1e-6)
     assert torch.allclose(batch_adapter.projection.weight.grad,
                           single_adapter.projection.weight.grad, atol=1e-6)
+
+
+def test_paired_losses_reuse_adapter_outputs_for_swapped_events() -> None:
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device, lm.dtype = torch.device("cpu"), torch.float32
+    embedding = torch.nn.Embedding(8, 2)
+    seen = []
+
+    class Encoder:
+        layers = []
+
+        def __call__(self, *, inputs_embeds, **kwargs):
+            seen.append(inputs_embeds)
+            return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+    class Adapter(torch.nn.Module):
+        def forward(self, features, mask):
+            self.calls = getattr(self, "calls", 0) + 1
+            return features + torch.rand_like(features), mask
+
+    lm.model = SimpleNamespace(encoder=Encoder(), diffusion_head=torch.nn.Linear(2, 8),
+                               get_input_embeddings=lambda: embedding)
+    lm._prompt_ids = lambda q: torch.tensor([[1]])
+    lm._answer_ids = lambda a: torch.tensor([[2]])
+    adapter = Adapter()
+    loss = lm.batch_losses(adapter, torch.zeros(2, 1, 2), torch.ones(2, 1, dtype=torch.bool),
+                           ["q1", "q2"], ["a1", "a2"], pair_event_roll=True)
+    assert loss.shape == (4,)
+    assert adapter.calls == 1
+    assert torch.equal(seen[0][:2, 0], seen[0][2:, 0].roll(-1, dims=0))
 
 
 def test_voxel_encoder_receives_gradients_and_evaluation_can_precompute() -> None:

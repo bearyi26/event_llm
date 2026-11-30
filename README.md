@@ -158,10 +158,67 @@ training-size experiments. To bypass that cache, pass `--no-feature-cache`.
 Use smaller `--train-limit` and `--validation-limit` values for a smoke run
 while the full dataset is downloading.
 
+To train on newly downloaded data while retaining validation examples from a
+frozen snapshot, pass `--data-root` for the expanded dataset and
+`--validation-data-root` for the snapshot. Use the same annotations, test
+file, seed, validation fraction, and validation limit as the original run.
+Training excludes the selected validation and test event files. Keep the
+snapshot unchanged and compare the checkpoint's `validation_ids_sha256` when
+comparing runs; `validate_grounding` also verifies that hash.
+
+Two optional F3 input changes can be tested independently:
+
+- `--f3-preserve-aspect-ratio` centers events in the F3 field without stretching
+  their inferred spatial aspect ratio. The input dimensions are inferred from
+  the maximum event coordinates, so sparse streams may not reveal the true
+  sensor dimensions.
+- `--f3-polarity-features` appends two normalized polarity-count maps to the
+  pooled F3 features. The frozen F3 checkpoint itself remains polarity-blind;
+  the extra maps give the adapter direct access to coarse polarity information.
+
+Both options are off by default and use separate feature-cache entries.
+They change the input distribution, so they require adapter training and do
+not guarantee better answers. An existing compatible adapter can be warm-started
+with the polarity option: its two new input weights start at zero. A larger
+`--pool-size` retains a finer spatial grid but increases memory and compute
+substantially. To warm-start an F3 adapter at a different pool size, add
+`--resize-spatial-embeddings`; the learned spatial and position embeddings are
+bilinearly interpolated. A changed grid still requires training and evaluation.
+
 The adapter reduces F3 maps to 8-by-8 spatial tokens per 20 ms window, applies
 a small temporal Transformer, then projects the result into Nemotron's token
 embedding space. Its checkpoint and experiment settings are saved in the
 output directory.
+
+An experimental F3 `--adapter-variant grounded` adds a direct, initially
+zero-valued projection from normalized F3 features to the language-model
+embeddings. It can start from an existing standard F3 adapter using
+`--init-checkpoint RUN_DIR`; this initializes weights only, not the optimizer or
+epoch, and requires compatible architecture and the same fixed test set.
+Use a different output directory.
+
+The optional `--grounding-loss-weight 0.5 --grounding-margin 0.1` adds a
+pairwise loss that encourages a reference answer to be more likely with its
+own event features than with features from another example in the same
+micro-batch. Pairs with the same event or identical reference answers are
+excluded, as are same-class paths and highly similar answers to the same
+question. Matched and shifted comparisons reuse the same adapter output for
+each event, avoiding independent adapter dropout for the same features.
+This is experimental: different scenes may still share an answer, so false
+negatives are possible. It requires autoregressive mode and a
+micro-batch size of at least two, increases compute and memory use, and does
+not guarantee better predictions. Training loss then includes the ranking
+term; validation loss remains ordinary answer-token cross-entropy.
+
+For datasets whose event paths encode ImageNet synsets, the grounded adapter
+also supports `--event-class-loss-weight 0.05`. It adds a training-only
+classification objective using class IDs from paths such as
+`n01234567/n01234567_1.npy`; unmatched paths are excluded. The vocabulary
+comes only from the training split, not the test or validation sets. This
+assumes those path labels describe the events and is another experiment, not a
+guarantee of improved question-answering. The classifier is saved with the
+adapter but is not used to generate answers. Its weighted loss is included in
+training loss, but not validation loss.
 
 For one data-parallel training run on both GPUs, use:
 
@@ -226,6 +283,32 @@ model and answer-only vocabulary projection reduce GPU memory and computation.
 Training-size comparisons still need multiple completed runs and evaluations.
 Epoch times include validation but exclude model initialization and the first
 feature extraction used to determine the adapter dimensions.
+
+### Check validation grounding
+
+The following reconstructs the checkpoint's held-out validation split and checks
+its hash before comparing reference-answer loss with matching, shifted, and
+zeroed F3 features. It also generates answers for inspection:
+
+```bash
+python -m event_llm.validate_grounding \
+  --data-root "$DATA_ROOT" \
+  --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" \
+  --test-jsonl data/test.jsonl --checkpoint runs/f3_nemotron \
+  --output-dir runs/f3_nemotron_validation --count 128
+```
+
+The output directory must be new. A lower matching loss than shifted loss
+suggests sensitivity to the event, not necessarily correct grounding. The
+median shifted-minus-matched loss shows whether the average is driven by
+outliers. The generated validation JSONL can also be scored with
+`event_llm.score_predictions` before selecting a checkpoint; its category is
+`validation`, not a reviewed test category. Scoring sends the validation
+questions, references, and predictions to the provider. The reported unigram
+token F1 is only a lexical proxy, not semantic accuracy;
+inspect the predictions and use independent evaluation for final quality. For
+checkpoints with the auxiliary classifier, the report also includes top-1 and
+top-5 class accuracy on validation paths with a class seen during training.
 
 ## Baselines and diffusion
 
