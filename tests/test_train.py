@@ -51,6 +51,7 @@ def _args(tmp_path: Path, output: str):
         "--test-jsonl", str(tmp_path / "test.jsonl"),
         "--output-dir", str(tmp_path / output), "--device", "cpu",
         "--gradient-accumulation-steps", "4", "--micro-batch-size", "2", "--log-every", "1",
+        "--grounding-loss-weight", "0", "--event-class-loss-weight", "0",
     ])
 
 
@@ -97,6 +98,135 @@ def test_training_logs_batched_and_uneven_progress(tmp_path: Path, monkeypatch) 
     distributed_state = torch.load(distributed / "adapter.pt", weights_only=True)
     for key in single_state:
         assert torch.allclose(single_state[key], distributed_state[key], atol=1e-6)
+
+
+def test_f3_defaults_apply_grounding_to_eligible_pairs(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    examples = [Example(str(i), f"{i}.npy", "question", f"answer {i}") for i in range(8)]
+    monkeypatch.setattr(
+        train, "select_train_validation_examples",
+        lambda *args, **kwargs: (examples[:5], examples[5:], 0),
+    )
+    calls = []
+
+    class GroundingLM(LanguageModel):
+        device = torch.device("cpu")
+
+        def batch_losses(self, adapter, features, masks, questions, answers, pair_event_roll=False):
+            assert pair_event_roll
+            calls.append(len(questions))
+            matched = adapter(features).square().flatten()
+            return torch.cat((matched, matched.roll(1)))
+
+    monkeypatch.setattr(train, "NemotronLanguageModel", GroundingLM)
+    args = _args(tmp_path, "grounding")
+    args.micro_batch_size = None
+    args.grounding_loss_weight = None
+    train.run_training(args)
+    config = json.loads((tmp_path / "grounding" / "config.json").read_text())
+    assert calls and all(count == 2 for count in calls)
+    assert config["micro_batch_size"] == 2
+    assert config["grounding_loss_weight"] == pytest.approx(0.2)
+    assert config["grounding_margin"] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize(("backend", "mode"), [("f3", "diffusion"), ("voxel", "autoregressive")])
+def test_grounding_defaults_preserve_other_training_modes(tmp_path: Path, monkeypatch, backend: str, mode: str) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    monkeypatch.setattr(LanguageModel, "diffusion_loss", LanguageModel.loss, raising=False)
+    args = _args(tmp_path, "other")
+    args.backend, args.mode = backend, mode
+    args.micro_batch_size = None
+    args.grounding_loss_weight = None
+    args.event_class_loss_weight = None
+    train.run_training(args)
+    config = json.loads((tmp_path / "other" / "config.json").read_text())
+    assert config["micro_batch_size"] == 1
+    assert config["grounding_loss_weight"] == 0
+    assert config["event_class_loss_weight"] == 0
+
+
+def test_grounding_requires_real_pair_capacity_and_can_be_disabled(tmp_path: Path, monkeypatch) -> None:
+    args = _args(tmp_path, "run")
+    args.grounding_loss_weight = None
+    args.micro_batch_size = 1
+    with pytest.raises(ValueError, match="use --grounding-loss-weight 0"):
+        train.run_training(args)
+    args.micro_batch_size = 2
+    args.gradient_accumulation_steps = 3
+    with pytest.raises(ValueError, match="two examples per rank"):
+        train._run_training(args, torch.device("cpu"), rank=0, world_size=2)
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    args.micro_batch_size = 1
+    args.grounding_loss_weight = 0
+    train.run_training(args)
+    config = json.loads((tmp_path / "run" / "config.json").read_text())
+    assert config["grounding_loss_weight"] == 0
+
+
+def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    real_build_adapter = train.build_adapter
+    _configure_fakes(monkeypatch.setattr)
+    examples = [
+        Example(str(i), f"n{i:08d}/n{i:08d}_1.npy", "question", "answer")
+        for i in range(8)
+    ]
+    monkeypatch.setattr(
+        train, "select_train_validation_examples",
+        lambda *args, **kwargs: (examples[:5], examples[5:], 0),
+    )
+    monkeypatch.setattr(train, "build_adapter", real_build_adapter)
+
+    class FeatureCache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, example):
+            return torch.full((2, 2, 2, 4), float(example.id)), torch.tensor([True, False])
+
+    class LM:
+        hidden_size = 3
+        device = torch.device("cpu")
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def batch_loss(self, adapter, features, masks, questions, answers):
+            embeddings, mask = adapter(features, masks)
+            assert embeddings.shape == (len(questions), 3, 3)
+            assert mask.all()
+            return embeddings.square().mean()
+
+        def loss(self, adapter, features, mask, question, answer):
+            return self.batch_loss(adapter, features[None], mask[None], [question], [answer])
+
+    monkeypatch.setattr(train, "FeatureCache", FeatureCache)
+    monkeypatch.setattr(train, "NemotronLanguageModel", LM)
+    args = _args(tmp_path, "resampler")
+    args.event_class_loss_weight = None
+    args.resampler_queries = 3
+    args.max_windows, args.pool_size = 2, 2
+    args.adapter_hidden_size, args.attention_heads, args.transformer_layers = 8, 2, 1
+    train.run_training(args)
+    output = tmp_path / "resampler"
+    config = json.loads((output / "config.json").read_text())
+    assert (config["adapter_variant"], config["resampler_queries"]) == ("resampler", 3)
+    assert config["resampler_architecture"] == "conv_mlp"
+    assert config["resampler_classifier_input"] == "latent"
+    assert config["event_class_loss_weight"] == pytest.approx(0.1)
+    assert len(config["event_class_names"]) == 5
+    assert config["f3_crop_sensor"] is True
+    assert config["f3_pool_mode"] == "avgmax"
+    adapter = real_build_adapter(config)
+    adapter.load_state_dict(torch.load(output / "adapter.pt", weights_only=True), strict=True)
 
 
 def test_joint_training_updates_and_saves_f3(tmp_path: Path, monkeypatch) -> None:
@@ -150,6 +280,28 @@ def test_reverse_time_is_stored_in_checkpoint_config(tmp_path: Path, monkeypatch
     assert config["f3_preserve_aspect_ratio"] is True
     assert seen[0]["f3_sensor_size"] == [640, 480]
     assert config["f3_sensor_size"] == [640, 480]
+    assert config["adapter_variant"] == "resampler"
+    assert config["resampler_queries"] == 128
+    assert config["pool_size"] == 24
+    assert config["f3_crop_sensor"] is True
+    assert config["f3_pool_mode"] == "avgmax"
+
+
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        ("--adapter-variant standard", "requires the resampler"),
+        ("--adapter-variant grounded", "requires the resampler"),
+        ("--f3-pool-mode avg", "requires average-plus-max"),
+    ],
+)
+def test_f3_training_rejects_nonmandatory_architecture(tmp_path: Path, option: str, message: str) -> None:
+    args = _args(tmp_path, "run")
+    parsed = _build_parser().parse_args(["train", *option.split()])
+    args.adapter_variant = parsed.adapter_variant
+    args.f3_pool_mode = parsed.f3_pool_mode
+    with pytest.raises(ValueError, match=message):
+        train.run_training(args)
 
 
 @pytest.mark.parametrize(
@@ -190,6 +342,11 @@ def test_training_resolves_spatial_convention(
     assert seen[0]["f3_preserve_aspect_ratio"] is expected
     assert config["f3_preserve_aspect_ratio"] is expected
     assert config["f3_center_sensor"] is args.f3_center_sensor
+    if backend != "f3":
+        assert config["adapter_variant"] == "standard"
+        assert config["pool_size"] == 8
+        assert config["f3_crop_sensor"] is False
+        assert config["f3_pool_mode"] == "avg"
 
 
 def test_explicit_center_and_resize_are_mutually_exclusive(tmp_path: Path) -> None:
@@ -362,6 +519,113 @@ def test_event_class_loss_trains_head_and_ignores_unlabeled_examples() -> None:
     assert event_class_id("n00000001/n00000002_1.npy") == ""
 
 
+def test_resampler_class_loss_trains_shared_features_and_skips_unlabeled() -> None:
+    from event_llm.models import ResamplerEventAdapter
+
+    examples = [
+        Example("0", "n00000001/n00000001_1.npy", "q", "a"),
+        Example("1", "other/other_1.npy", "q", "a"),
+    ]
+
+    class FeatureCache:
+        def get(self, example):
+            return torch.ones(1, 2, 2, 4), torch.tensor([True])
+
+    class Model:
+        device = torch.device("cpu")
+
+        def batch_loss(self, *args):
+            return torch.tensor(0.0)
+
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, lm_hidden_size=12, max_windows=1, pool_size=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_queries=3, num_event_classes=2,
+    ).eval()
+    indices = {"n00000001": 0, "n00000002": 1}
+    features, mask = FeatureCache().get(examples[0])
+    expected = torch.nn.functional.cross_entropy(
+        adapter.classify(features.unsqueeze(0), mask.unsqueeze(0)), torch.tensor([0])
+    ) * 0.1 / 2
+    loss = train._batch_loss(
+        examples, FeatureCache(), Model(), adapter, "autoregressive",
+        event_class_loss_weight=0.1, event_class_indices=indices,
+    )
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    assert adapter.event_classifier.weight.grad.abs().sum() > 0
+    assert adapter.cross_attention.in_proj_weight.grad.abs().sum() > 0
+    assert adapter.spatial_encoder[0].weight.grad.abs().sum() > 0
+    assert adapter.latent_aggregator.layers[0].linear1.weight.grad.abs().sum() > 0
+    assert all(parameter.grad is None for parameter in adapter.output_projection.parameters())
+    unlabeled = [Example("1", "other/other_1.npy", "q", "a")] * 2
+    assert train._batch_loss(
+        unlabeled, FeatureCache(), Model(), adapter, "autoregressive",
+        event_class_loss_weight=0.1, event_class_indices=indices,
+    ).item() == 0
+
+
+def test_warmstart_resampler_with_class_head_and_reload(tmp_path: Path) -> None:
+    from event_llm.baselines import build_adapter
+
+    config = {
+        "feature_dim": 4, "lm_hidden_size": 12, "max_windows": 1, "pool_size": 2,
+        "adapter_hidden_size": 16, "attention_heads": 4, "transformer_layers": 1,
+        "backend": "f3", "f3_model": "f3", "window_ms": 20,
+        "lm_model": "lm", "mode": "autoregressive", "test_sha256": "same",
+        "adapter_variant": "resampler", "resampler_queries": 3, "event_class_names": [],
+    }
+    original = build_adapter(config).eval()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(original.state_dict(), tmp_path / "adapter.pt")
+    target_config = {
+        **config, "resampler_classifier_input": "latent",
+        "event_class_names": ["n00000001", "n00000002"],
+    }
+    target = build_adapter(target_config).eval()
+    train._initialize_adapter(target, target_config, tmp_path, "same")
+    features, mask = torch.randn(1, 1, 2, 2, 4), torch.tensor([[True]])
+    torch.testing.assert_close(target(features, mask)[0], original(features, mask)[0])
+    restored = build_adapter(target_config).eval()
+    assert restored.event_classifier.in_features == config["adapter_hidden_size"]
+    restored.load_state_dict(target.state_dict(), strict=True)
+    torch.testing.assert_close(restored.classify(features, mask), target.classify(features, mask))
+    (tmp_path / "config.json").write_text(json.dumps(target_config))
+    torch.save(target.state_dict(), tmp_path / "adapter.pt")
+    with pytest.raises(ValueError, match="vocabulary"):
+        train._initialize_adapter(
+            restored, {**target_config, "event_class_names": ["n00000003", "n00000004"]},
+            tmp_path, "same",
+        )
+    with pytest.raises(ValueError, match="classifier input"):
+        train._initialize_adapter(
+            restored, {**target_config, "resampler_classifier_input": "projected"},
+            tmp_path, "same",
+        )
+
+
+def test_legacy_resampler_classifier_checkpoint_remains_compatible(tmp_path: Path) -> None:
+    from event_llm.baselines import build_adapter
+
+    config = {
+        "feature_dim": 4, "lm_hidden_size": 12, "max_windows": 1, "pool_size": 2,
+        "adapter_hidden_size": 16, "attention_heads": 4, "transformer_layers": 1,
+        "backend": "f3", "f3_model": "f3", "window_ms": 20,
+        "lm_model": "lm", "mode": "autoregressive", "test_sha256": "same",
+        "adapter_variant": "resampler", "resampler_queries": 3,
+        "event_class_names": ["n00000001", "n00000002"],
+    }
+    original = build_adapter(config).eval()
+    assert original.classifier_input == "projected"
+    assert original.event_classifier.in_features == config["lm_hidden_size"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(original.state_dict(), tmp_path / "adapter.pt")
+    restored = build_adapter(config).eval()
+    train._initialize_adapter(restored, config, tmp_path, "same")
+    features, mask = torch.randn(1, 1, 2, 2, 4), torch.tensor([[True]])
+    torch.testing.assert_close(restored.classify(features, mask), original.classify(features, mask))
+
+
 def test_initialize_standard_checkpoint_as_grounded(tmp_path: Path) -> None:
     from event_llm.models import EventAdapter, GroundedEventAdapter
 
@@ -458,3 +722,55 @@ def test_initialize_adapter_with_resized_spatial_embeddings(tmp_path: Path) -> N
     output, mask = target(torch.randn(1, 2, 4, 4, 4), torch.tensor([[True, False]]))
     assert output.shape == (1, 32, 12)
     assert mask.sum() == 16
+
+
+def test_resampler_warm_start_resizes_spatial_embedding(tmp_path: Path) -> None:
+    from event_llm.models import ResamplerEventAdapter
+
+    config = {
+        "feature_dim": 4, "lm_hidden_size": 12, "max_windows": 2, "pool_size": 2,
+        "adapter_hidden_size": 16, "attention_heads": 4, "transformer_layers": 1,
+        "backend": "f3", "f3_model": "f3", "window_ms": 20,
+        "lm_model": "lm", "mode": "autoregressive", "test_sha256": "same",
+        "adapter_variant": "resampler", "resampler_queries": 3,
+        "resampler_architecture": "conv_mlp",
+    }
+    keys = ("feature_dim", "lm_hidden_size", "max_windows", "pool_size",
+            "adapter_hidden_size", "attention_heads", "transformer_layers")
+    kwargs = {key: config[key] for key in keys}
+    original = ResamplerEventAdapter(**kwargs, num_queries=3)
+    target = ResamplerEventAdapter(**{**kwargs, "pool_size": 4}, num_queries=3)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(original.state_dict(), tmp_path / "adapter.pt")
+    target_config = {**config, "pool_size": 4, "resize_spatial_embeddings": True}
+    train._initialize_adapter(target, target_config, tmp_path, "same")
+    assert target.spatial_embedding.shape == (1, 16, 16)
+    torch.testing.assert_close(target.queries, original.queries)
+    with pytest.raises(ValueError, match="query count"):
+        train._initialize_adapter(target, {**target_config, "resampler_queries": 4}, tmp_path, "same")
+    with pytest.raises(ValueError, match="architecture"):
+        train._initialize_adapter(target, {**target_config, "resampler_architecture": "legacy"}, tmp_path, "same")
+
+
+def test_conv_resampler_warm_start_adds_polarity_channels(tmp_path: Path) -> None:
+    from event_llm.baselines import build_adapter
+
+    config = {
+        "feature_dim": 4, "lm_hidden_size": 12, "max_windows": 1, "pool_size": 2,
+        "adapter_hidden_size": 16, "attention_heads": 4, "transformer_layers": 1,
+        "backend": "f3", "f3_model": "f3", "window_ms": 20,
+        "lm_model": "lm", "mode": "autoregressive", "test_sha256": "same",
+        "adapter_variant": "resampler", "resampler_queries": 3,
+        "resampler_architecture": "conv_mlp",
+    }
+    original = build_adapter(config).eval()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(original.state_dict(), tmp_path / "adapter.pt")
+    target_config = {**config, "feature_dim": 6, "f3_polarity_features": True}
+    target = build_adapter(target_config).eval()
+    train._initialize_adapter(target, target_config, tmp_path, "same")
+    features = torch.randn(1, 1, 2, 2, 4)
+    extended = torch.cat((features, torch.rand(1, 1, 2, 2, 2)), dim=-1)
+    mask = torch.tensor([[True]])
+    torch.testing.assert_close(original(features, mask)[0], target(extended, mask)[0])
+    assert torch.count_nonzero(target.spatial_encoder[0].weight[:, -2:]) == 0

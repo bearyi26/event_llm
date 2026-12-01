@@ -31,6 +31,7 @@ from event_llm.models import (
     F3FeatureExtractor,
     GroundedEventAdapter,
     NemotronLanguageModel,
+    ResamplerEventAdapter,
 )
 
 
@@ -135,8 +136,8 @@ def _batch_loss(
             ranking = F.relu(grounding_margin + matched[valid] - mismatched[valid]).mean()
             loss = matched.mean() + grounding_loss_weight * ranking
     if event_class_loss_weight:
-        if not isinstance(adapter, GroundedEventAdapter) or not event_class_indices:
-            raise ValueError("Event class loss requires a grounded adapter and class indices")
+        if not isinstance(adapter, (GroundedEventAdapter, ResamplerEventAdapter)) or not event_class_indices:
+            raise ValueError("Event class loss requires a classification-capable adapter and class indices")
         labels = [event_class_indices.get(event_class_id(example.event_data), -1) for example in examples]
         targets = torch.tensor(labels, device=language_model.device, dtype=torch.long)
         labeled = targets >= 0
@@ -181,14 +182,29 @@ def _initialize_adapter(
     target_variant = config.get("adapter_variant", "standard")
     if source_variant != target_variant and (source_variant, target_variant) != ("standard", "grounded"):
         raise ValueError("Incompatible initial and requested adapter variants")
+    if target_variant == "resampler" and source.get("resampler_queries", 128) != config.get("resampler_queries", 128):
+        raise ValueError("Initial checkpoint resampler query count does not match")
+    if target_variant == "resampler" and (
+        source.get("resampler_architecture", "legacy")
+        != config.get("resampler_architecture", "legacy")
+    ):
+        raise ValueError("Initial checkpoint resampler architecture does not match; use a fresh adapter")
     source_classes = source.get("event_class_names", [])
     target_classes = config.get("event_class_names", [])
     if source_classes and source_classes != target_classes:
         raise ValueError("Initial checkpoint event class vocabulary does not match")
+    if source_classes and target_variant == "resampler" and (
+        source.get("resampler_classifier_input", "projected")
+        != config.get("resampler_classifier_input", "projected")
+    ):
+        raise ValueError("Initial checkpoint resampler classifier input does not match")
     state = torch.load(checkpoint / "adapter.pt", map_location="cpu", weights_only=True)
     if resize_spatial:
         hidden_size = config["adapter_hidden_size"]
-        for key, windows in (("spatial_embedding", 1), ("position_embedding", config["max_windows"])):
+        embeddings = [("spatial_embedding", 1)]
+        if target_variant != "resampler":
+            embeddings.append(("position_embedding", config["max_windows"]))
+        for key, windows in embeddings:
             embedding = state[key].reshape(windows, source_pool, source_pool, hidden_size)
             embedding = F.interpolate(
                 embedding.permute(0, 3, 1, 2), size=(target_pool, target_pool),
@@ -196,9 +212,11 @@ def _initialize_adapter(
             )
             state[key] = embedding.permute(0, 2, 3, 1).reshape(1, windows * target_pool**2, hidden_size)
     if expand_polarity:
-        for key in ("input_projection.weight", "visual_skip.weight"):
+        for key in ("input_projection.weight", "input_projection.0.weight", "visual_skip.weight"):
             if key in state:
                 state[key] = F.pad(state[key], (0, 2))
+        if "spatial_encoder.0.weight" in state:
+            state["spatial_encoder.0.weight"] = F.pad(state["spatial_encoder.0.weight"], (0, 0, 0, 0, 0, 2))
     missing, unexpected = adapter.load_state_dict(state, strict=False)
     expected_missing = {"visual_skip.weight"} if source_variant != target_variant else set()
     if target_classes and not source_classes:
@@ -273,9 +291,28 @@ def run_training(args: Any) -> None:
 
 
 def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -> None:
+    default_grounding = args.backend == "f3" and args.mode == "autoregressive"
+    if args.micro_batch_size is None:
+        args.micro_batch_size = 2 if default_grounding else 1
+    if args.grounding_loss_weight is None:
+        args.grounding_loss_weight = 0.2 if default_grounding else 0.0
+    if args.event_class_loss_weight is None:
+        args.event_class_loss_weight = 0.1 if default_grounding else 0.0
+    if args.adapter_variant is None:
+        args.adapter_variant = "resampler" if args.backend == "f3" else "standard"
+    if args.pool_size is None:
+        args.pool_size = 24 if args.backend == "f3" else 8
+    if args.f3_pool_mode is None:
+        args.f3_pool_mode = "avgmax" if args.backend == "f3" else "avg"
+    if args.backend == "f3":
+        if args.adapter_variant != "resampler":
+            raise ValueError("F3 training requires the resampler adapter")
+        if args.f3_pool_mode != "avgmax":
+            raise ValueError("F3 training requires average-plus-max pooling")
+        args.f3_crop_sensor = True
     if (args.epochs <= 0 or args.gradient_accumulation_steps <= 0
-            or args.micro_batch_size <= 0 or args.log_every <= 0):
-        raise ValueError("epochs, gradient accumulation, micro-batch size, and log interval must be positive")
+            or args.micro_batch_size <= 0 or args.log_every <= 0 or args.pool_size <= 0):
+        raise ValueError("epochs, gradient accumulation, micro-batch size, log interval, and pool size must be positive")
     if args.mode == "diffusion" and args.backend != "f3":
         raise ValueError("The diffusion comparison uses the F3 encoder")
     if args.mode == "diffusion" and args.micro_batch_size != 1:
@@ -287,12 +324,19 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if not math.isfinite(args.event_class_loss_weight) or args.event_class_loss_weight < 0:
         raise ValueError("event class loss weight must be finite and non-negative")
     if args.grounding_loss_weight and (args.mode != "autoregressive" or args.micro_batch_size < 2):
-        raise ValueError("Grounding loss requires autoregressive mode and micro-batch-size at least 2")
+        raise ValueError(
+            "Grounding loss requires autoregressive mode and micro-batch-size at least 2; "
+            "use --grounding-loss-weight 0 to disable it"
+        )
+    if args.grounding_loss_weight and args.gradient_accumulation_steps < 2 * world_size:
+        raise ValueError("Grounding loss requires at least two examples per rank in each full accumulation group")
     if args.adapter_variant != "standard" and args.backend != "f3":
-        raise ValueError("The grounded adapter variant requires the F3 backend")
+        raise ValueError("The selected adapter variant requires the F3 backend")
+    if args.resampler_queries <= 0:
+        raise ValueError("resampler-queries must be positive")
     if args.backend != "f3" and (
         args.f3_preserve_aspect_ratio or args.f3_polarity_features or args.f3_reverse_time
-        or args.f3_center_sensor or args.f3_checkpoint
+        or args.f3_center_sensor or args.f3_checkpoint or args.f3_crop_sensor or args.f3_pool_mode != "avg"
     ):
         raise ValueError("F3 preprocessing options require the F3 backend")
     if args.f3_checkpoint and args.init_checkpoint:
@@ -301,8 +345,10 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("Sensor centering and aspect-ratio scaling are mutually exclusive")
     if args.resize_spatial_embeddings and (args.backend != "f3" or not args.init_checkpoint):
         raise ValueError("Spatial embedding resizing requires an initial F3 checkpoint")
-    if args.event_class_loss_weight and (args.adapter_variant != "grounded" or args.mode != "autoregressive"):
-        raise ValueError("Event class loss requires the grounded adapter in autoregressive mode")
+    if args.event_class_loss_weight and (
+        args.adapter_variant not in ("grounded", "resampler") or args.mode != "autoregressive"
+    ):
+        raise ValueError("Event class loss requires a grounded or resampler adapter in autoregressive mode")
     if args.finetune_f3 and (args.backend != "f3" or args.mode != "autoregressive"):
         raise ValueError("F3 fine-tuning requires the F3 backend and autoregressive mode")
     if not math.isfinite(args.f3_learning_rate) or args.f3_learning_rate <= 0:
@@ -358,6 +404,12 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         source_config = json.loads(
             (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
         )
+    resampler_architecture = args.resampler_architecture
+    if resampler_architecture is None:
+        resampler_architecture = (
+            source_config.get("resampler_architecture", "legacy")
+            if args.init_checkpoint else "conv_mlp"
+        )
     reverse_time = args.f3_reverse_time
     if reverse_time is None:
         reverse_time = (
@@ -381,6 +433,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "pool_size": args.pool_size,
         "f3_preserve_aspect_ratio": preserve_aspect_ratio,
         "f3_polarity_features": args.f3_polarity_features,
+        "f3_crop_sensor": args.f3_crop_sensor,
+        "f3_pool_mode": args.f3_pool_mode,
         "f3_reverse_time": reverse_time,
         "f3_center_sensor": args.f3_center_sensor,
         "f3_sensor_size": (
@@ -467,6 +521,12 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "attention_heads": args.attention_heads,
         "transformer_layers": args.transformer_layers,
         "adapter_variant": args.adapter_variant,
+        "resampler_queries": args.resampler_queries,
+        "resampler_architecture": resampler_architecture,
+        "resampler_classifier_input": (
+            source_config.get("resampler_classifier_input", "projected")
+            if source_config.get("event_class_names") else "latent"
+        ),
         "event_class_names": event_class_names,
     }
     adapter = build_adapter({**extractor_config, **adapter_config}).to(device)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -39,12 +40,14 @@ class F3FeatureExtractor:
         model_name: str = DEFAULT_F3_MODEL,
         window_ms: int = 20,
         max_windows: int = 5,
-        pool_size: int = 8,
+        pool_size: int = 24,
         preserve_aspect_ratio: bool | None = None,
         polarity_features: bool = False,
         reverse_time: bool = True,
         center_sensor: bool = False,
         sensor_size: tuple[int, int] | None = DEFAULT_F3_SENSOR_SIZE,
+        crop_sensor: bool = True,
+        pool_mode: str = "avgmax",
     ) -> None:
         self.device = device
         self.model_name = model_name
@@ -56,9 +59,13 @@ class F3FeatureExtractor:
         self.reverse_time = reverse_time
         self.center_sensor = center_sensor
         self.sensor_size = sensor_size
+        self.crop_sensor = crop_sensor
+        self.pool_mode = pool_mode
         self.checkpoint_identity = ""
         if center_sensor and self.preserve_aspect_ratio:
             raise ValueError("Sensor centering and aspect-ratio scaling are mutually exclusive")
+        if pool_mode not in ("avg", "avgmax"):
+            raise ValueError("F3 pool mode must be avg or avgmax")
         self.trainable = False
         # F3 creates unregistered tensors on the current CUDA device at initialization.
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
@@ -89,7 +96,10 @@ class F3FeatureExtractor:
         if hasattr(self.model, "decoder"):
             self.model.decoder.requires_grad_(False)
 
-    def _pooled_features(self, points: torch.Tensor, event_counts: torch.Tensor) -> torch.Tensor:
+    def _pooled_features(
+        self, points: torch.Tensor, event_counts: torch.Tensor,
+        region: tuple[float, float, float, float] | None,
+    ) -> tuple[torch.Tensor, tuple[float, float, float, float]]:
         features = self.model(points, event_counts)
         if isinstance(features, (tuple, list)):
             features = features[-1]
@@ -98,10 +108,22 @@ class F3FeatureExtractor:
                 "F3 must return a rank-4 feature tensor when return_feat=True; "
                 f"received {type(features).__name__}"
             )
-        spatial = features.permute(0, 3, 1, 2).float()
-        return F.adaptive_avg_pool2d(
-            spatial, (self.pool_size, self.pool_size)
-        )[0].permute(1, 2, 0)
+        size_x, size_y = features.shape[1:3]
+        left, top, right, bottom = 0, 0, size_x, size_y
+        if region is not None:
+            left = max(0, math.floor(region[0] * size_x))
+            top = max(0, math.floor(region[1] * size_y))
+            right = min(size_x, math.ceil(region[2] * size_x))
+            bottom = min(size_y, math.ceil(region[3] * size_y))
+            if left >= right or top >= bottom:
+                raise ValueError("F3 sensor region does not overlap the feature field")
+        spatial = features[:, left:right, top:bottom].permute(0, 3, 1, 2).float()
+        pooled = F.adaptive_avg_pool2d(spatial, (self.pool_size, self.pool_size))
+        if getattr(self, "pool_mode", "avg") == "avgmax":
+            pooled = torch.cat(
+                (pooled, F.adaptive_max_pool2d(spatial, (self.pool_size, self.pool_size))), dim=1,
+            )
+        return pooled[0].permute(1, 2, 0), (left / size_x, top / size_y, right / size_x, bottom / size_y)
 
     def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
         event_data = load_event_stream(event_file)
@@ -124,16 +146,23 @@ class F3FeatureExtractor:
                     continue
                 centered = getattr(self, "center_sensor", False)
                 points_array = window.points.copy() if self.preserve_aspect_ratio or centered else window.points
+                region = (0.0, 0.0, 1.0, 1.0)
                 if centered:
                     width, height, x, y = f3_sensor_geometry(
                         event_data, self.model.w, self.model.h, sensor_size,
                     )
                     points_array[:, 0] = (points_array[:, 0] * width + x) / self.model.w
                     points_array[:, 1] = (points_array[:, 1] * height + y) / self.model.h
+                    region = (x / self.model.w, y / self.model.h,
+                              (x + width) / self.model.w, (y + height) / self.model.h)
                 if self.preserve_aspect_ratio:
                     ratio = (width / height) / (self.model.w / self.model.h)
                     axis, scale = (0, ratio) if ratio <= 1 else (1, 1 / ratio)
                     points_array[:, axis] = points_array[:, axis] * scale + (1 - scale) / 2
+                    if axis == 0:
+                        region = ((1 - scale) / 2, 0.0, (1 + scale) / 2, 1.0)
+                    else:
+                        region = (0.0, (1 - scale) / 2, 1.0, (1 + scale) / 2)
                 points = torch.from_numpy(points_array).to(self.device)
                 event_counts = torch.tensor(
                     [points.shape[0]],
@@ -141,12 +170,24 @@ class F3FeatureExtractor:
                     device=self.device,
                 )
                 if trainable and torch.is_grad_enabled():
-                    pooled = checkpoint(self._pooled_features, points, event_counts, use_reentrant=False)
+                    pooled, bounds = checkpoint(
+                        self._pooled_features, points, event_counts,
+                        region if getattr(self, "crop_sensor", False) else None,
+                        use_reentrant=False,
+                    )
                 else:
-                    pooled = self._pooled_features(points, event_counts)
+                    pooled, bounds = self._pooled_features(
+                        points, event_counts, region if getattr(self, "crop_sensor", False) else None,
+                    )
                 if self.polarity_features:
-                    x = np.minimum((points_array[:, 0] * self.pool_size).astype(np.int64), self.pool_size - 1)
-                    y = np.minimum((points_array[:, 1] * self.pool_size).astype(np.int64), self.pool_size - 1)
+                    x = np.clip(
+                        ((points_array[:, 0] - bounds[0]) / (bounds[2] - bounds[0]) * self.pool_size).astype(np.int64),
+                        0, self.pool_size - 1,
+                    )
+                    y = np.clip(
+                        ((points_array[:, 1] - bounds[1]) / (bounds[3] - bounds[1]) * self.pool_size).astype(np.int64),
+                        0, self.pool_size - 1,
+                    )
                     polarity = points_array[:, 3].astype(np.int64)
                     indices = (x * self.pool_size + y) * 2 + polarity
                     counts = np.bincount(indices, minlength=self.pool_size * self.pool_size * 2)
@@ -209,6 +250,10 @@ class FeatureCache:
         sensor_size = getattr(self.extractor, "sensor_size", None)
         if sensor_size is not None:
             identity.append(f"f3-sensor-size-{sensor_size[0]}x{sensor_size[1]}-v1")
+        if getattr(self.extractor, "crop_sensor", False):
+            identity.append("f3-crop-sensor-v1")
+        if getattr(self.extractor, "pool_mode", "avg") == "avgmax":
+            identity.append("f3-pool-avgmax-v1")
         checkpoint_identity = getattr(self.extractor, "checkpoint_identity", "")
         if checkpoint_identity:
             identity.append(checkpoint_identity)
@@ -313,6 +358,152 @@ class EventAdapter(nn.Module):
         return projected, token_mask
 
 
+def _classify_event_embeddings(
+    classifier: nn.Linear | None,
+    embeddings: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    if classifier is None:
+        raise ValueError("This adapter has no event classifier")
+    weights = mask.unsqueeze(-1).to(embeddings.dtype)
+    pooled = (embeddings * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1)
+    return classifier(pooled)
+
+
+class ResamplerEventAdapter(nn.Module):
+    def __init__(
+        self,
+        feature_dim: int,
+        lm_hidden_size: int,
+        max_windows: int = 5,
+        pool_size: int = 24,
+        adapter_hidden_size: int = 512,
+        attention_heads: int = 8,
+        transformer_layers: int = 2,
+        num_queries: int = 128,
+        num_event_classes: int = 0,
+        architecture: str = "conv_mlp",
+        classifier_input: str = "latent",
+    ) -> None:
+        super().__init__()
+        if num_queries <= 0 or transformer_layers <= 0:
+            raise ValueError("num_queries and transformer_layers must be positive")
+        if num_event_classes < 0:
+            raise ValueError("num_event_classes must be non-negative")
+        if attention_heads <= 0 or adapter_hidden_size % attention_heads:
+            raise ValueError("adapter_hidden_size must be divisible by positive attention_heads")
+        if architecture not in ("legacy", "conv_mlp"):
+            raise ValueError(f"Unknown resampler architecture: {architecture!r}")
+        if classifier_input not in ("latent", "projected"):
+            raise ValueError(f"Unknown resampler classifier input: {classifier_input!r}")
+        self.max_windows = max_windows
+        self.pool_size = pool_size
+        self.num_queries = num_queries
+        self.architecture = architecture
+        self.classifier_input = classifier_input
+        if architecture == "legacy":
+            self.input_projection = nn.Sequential(
+                nn.Linear(feature_dim, adapter_hidden_size),
+                nn.LayerNorm(adapter_hidden_size),
+            )
+        else:
+            self.spatial_encoder = nn.Sequential(
+                nn.Conv2d(feature_dim, 128, 3, padding=1),
+                nn.GroupNorm(8, 128),
+                nn.GELU(),
+                nn.Conv2d(128, 256, 3, padding=1),
+                nn.GroupNorm(8, 256),
+                nn.GELU(),
+                nn.Conv2d(256, adapter_hidden_size, 3, padding=1),
+            )
+        self.spatial_embedding = nn.Parameter(
+            torch.empty(1, pool_size * pool_size, adapter_hidden_size)
+        )
+        self.window_embedding = nn.Embedding(max_windows, adapter_hidden_size)
+        self.queries = nn.Parameter(torch.empty(1, num_queries, adapter_hidden_size))
+        nn.init.trunc_normal_(self.spatial_embedding, std=0.02)
+        nn.init.trunc_normal_(self.queries, std=0.02)
+        self.query_norm = nn.LayerNorm(adapter_hidden_size)
+        self.context_norm = nn.LayerNorm(adapter_hidden_size)
+        self.cross_attention = nn.MultiheadAttention(
+            adapter_hidden_size, attention_heads, batch_first=True,
+        )
+        layer = nn.TransformerEncoderLayer(
+            d_model=adapter_hidden_size,
+            nhead=attention_heads,
+            dim_feedforward=adapter_hidden_size * 2,
+            batch_first=True,
+            norm_first=True,
+            activation="gelu",
+        )
+        self.latent_aggregator = nn.TransformerEncoder(
+            layer, num_layers=transformer_layers, enable_nested_tensor=False,
+        )
+        if architecture == "legacy":
+            self.output_projection = nn.Linear(adapter_hidden_size, lm_hidden_size)
+        else:
+            self.output_projection = nn.Sequential(
+                nn.LayerNorm(adapter_hidden_size),
+                nn.Linear(adapter_hidden_size, adapter_hidden_size),
+                nn.GELU(),
+                nn.Linear(adapter_hidden_size, lm_hidden_size),
+            )
+        self.event_classifier = (
+            nn.Linear(
+                adapter_hidden_size if classifier_input == "latent" else lm_hidden_size,
+                num_event_classes,
+            ) if num_event_classes else None
+        )
+
+    def _encode(
+        self, features: torch.Tensor, window_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if features.ndim != 5:
+            raise ValueError("features must have shape (batch, windows, grid, grid, channels)")
+        batch, windows, height, width, channels = features.shape
+        if (windows, height, width) != (self.max_windows, self.pool_size, self.pool_size):
+            raise ValueError("feature tensor dimensions do not match this adapter")
+        if window_mask.shape != (batch, self.max_windows):
+            raise ValueError("window_mask must have shape (batch, max_windows)")
+        tokens_per_window = self.pool_size * self.pool_size
+        token_mask = window_mask.bool().repeat_interleave(tokens_per_window, dim=1)
+        if self.architecture == "legacy":
+            tokens = self.input_projection(features.reshape(batch, -1, channels).float())
+        else:
+            spatial = features.reshape(batch * windows, height, width, channels).permute(0, 3, 1, 2)
+            tokens = self.spatial_encoder(spatial.float()).permute(0, 2, 3, 1).reshape(batch, -1, self.spatial_embedding.shape[-1])
+        window_ids = torch.arange(windows, device=features.device).repeat_interleave(tokens_per_window)
+        tokens = tokens + self.window_embedding(window_ids).unsqueeze(0)
+        tokens = tokens + self.spatial_embedding.repeat(1, windows, 1)
+        tokens = self.context_norm(tokens).masked_fill(~token_mask.unsqueeze(-1), 0)
+        valid = token_mask.any(dim=1)
+        safe_mask = token_mask.clone()
+        safe_mask[:, 0] |= ~valid
+        queries = self.queries.expand(batch, -1, -1)
+        attended, _ = self.cross_attention(
+            self.query_norm(queries), tokens, tokens, key_padding_mask=~safe_mask, need_weights=False,
+        )
+        latent = self.latent_aggregator(queries + attended)
+        output_mask = valid.unsqueeze(1).expand(-1, self.num_queries)
+        return latent, output_mask
+
+    def forward(
+        self, features: torch.Tensor, window_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        latent, output_mask = self._encode(features, window_mask)
+        output = self.output_projection(latent).masked_fill(~output_mask.unsqueeze(-1), 0)
+        return output, output_mask
+
+    def classify(self, features: torch.Tensor, window_mask: torch.Tensor) -> torch.Tensor:
+        if self.event_classifier is None:
+            raise ValueError("This adapter has no event classifier")
+        if self.classifier_input == "latent":
+            embeddings, mask = self._encode(features, window_mask)
+        else:
+            embeddings, mask = self(features, window_mask)
+        return _classify_event_embeddings(self.event_classifier, embeddings, mask)
+
+
 class GroundedEventAdapter(EventAdapter):
     def __init__(
         self, feature_dim: int, lm_hidden_size: int, num_event_classes: int = 0,
@@ -343,8 +534,7 @@ class GroundedEventAdapter(EventAdapter):
         if self.event_classifier is None:
             raise ValueError("This adapter has no event classifier")
         embeddings, mask = self(features, window_mask)
-        pooled = embeddings.sum(dim=1) / mask.sum(dim=1, keepdim=True).clamp_min(1)
-        return self.event_classifier(pooled)
+        return _classify_event_embeddings(self.event_classifier, embeddings, mask)
 
 
 class NemotronLanguageModel:
@@ -403,6 +593,24 @@ class NemotronLanguageModel:
         if ids.ndim == 1:
             ids = ids.unsqueeze(0)
         return ids.to(self.device)
+
+    @torch.inference_mode()
+    def embedding_rms(
+        self, adapter: nn.Module, features: torch.Tensor, window_mask: torch.Tensor, question: str,
+    ) -> tuple[float, float]:
+        event_embeddings, event_mask = adapter(
+            features.unsqueeze(0).to(self.device, dtype=torch.float32),
+            window_mask.unsqueeze(0).to(self.device),
+        )
+        valid_events = event_embeddings[event_mask.bool()]
+        if valid_events.numel() == 0:
+            raise ValueError("Cannot measure embedding RMS without valid event tokens")
+        prompt = self.model.get_input_embeddings()(self._prompt_ids(question))
+        event_rms = valid_events.float().square().mean().sqrt().item()
+        text_rms = prompt.float().square().mean().sqrt().item()
+        if not math.isfinite(event_rms) or not math.isfinite(text_rms) or text_rms == 0:
+            raise ValueError("Event or text embeddings have invalid RMS")
+        return event_rms, text_rms
 
     def _answer_ids(self, answer: str) -> torch.Tensor:
         ids = self.tokenizer(

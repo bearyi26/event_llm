@@ -7,7 +7,7 @@ import torch
 
 from event_llm import validate_grounding
 from event_llm.data import Example
-from event_llm.models import GroundedEventAdapter
+from event_llm.models import GroundedEventAdapter, ResamplerEventAdapter
 
 
 def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path, monkeypatch):
@@ -47,6 +47,9 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
         def loss(self, adapter, features, mask, question, answer):
             return features[0]
 
+        def embedding_rms(self, adapter, features, mask, question):
+            return 2.0, 4.0
+
     monkeypatch.setattr(validate_grounding, "load_eventgpt_examples", lambda path: examples)
     monkeypatch.setattr(validate_grounding, "read_reviewed_examples", lambda *args, **kwargs: [])
     monkeypatch.setattr(
@@ -72,6 +75,7 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
     metrics = json.loads((output / "metrics.json").read_text())
     assert metrics["matched_better_fraction"] == pytest.approx(2 / 3)
     assert metrics["token_f1"] == pytest.approx(2 / 3)
+    assert metrics["mean_event_to_text_rms_ratio"] == pytest.approx(0.5)
     with pytest.raises(FileExistsError):
         validate_grounding.run(args)
     test_file.write_text("different")
@@ -79,8 +83,9 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
         validate_grounding.run(args)
 
 
-def test_class_diagnostic_handles_unknown_and_known_synsets():
-    adapter = GroundedEventAdapter(
+@pytest.mark.parametrize("adapter_type", [GroundedEventAdapter, ResamplerEventAdapter])
+def test_class_diagnostic_handles_unknown_and_known_synsets(adapter_type):
+    adapter = adapter_type(
         feature_dim=4, lm_hidden_size=6, max_windows=1, pool_size=1,
         adapter_hidden_size=8, attention_heads=2, transformer_layers=1,
         num_event_classes=2,

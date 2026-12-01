@@ -8,7 +8,10 @@ from transformers.tokenization_utils_base import BatchEncoding
 
 from event_llm import baselines
 from event_llm.baselines import CLIPAdapter, VoxelAdapter, load_finetuned_f3
-from event_llm.models import EventAdapter, F3FeatureExtractor, FeatureCache, GroundedEventAdapter, NemotronLanguageModel
+from event_llm.models import (
+    EventAdapter, F3FeatureExtractor, FeatureCache, GroundedEventAdapter, NemotronLanguageModel,
+    ResamplerEventAdapter,
+)
 from event_llm.data import Example
 
 
@@ -45,6 +48,82 @@ def test_event_adapter_rejects_mismatched_window_shapes() -> None:
 
     with pytest.raises(ValueError, match="dimensions do not match"):
         adapter(torch.randn(1, 1, 2, 2, 4), torch.tensor([[True]]))
+
+
+def test_resampler_compresses_tokens_masks_windows_and_trains() -> None:
+    torch.manual_seed(7)
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, lm_hidden_size=12, max_windows=2, pool_size=3,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1, num_queries=5,
+    ).eval()
+    features = torch.randn(3, 2, 3, 3, 4, requires_grad=True)
+    mask = torch.tensor([[True, False], [True, True], [False, False]])
+    output, output_mask = adapter(features, mask)
+    assert output.shape == (3, 5, 12)
+    assert output_mask.tolist() == [[True] * 5, [True] * 5, [False] * 5]
+    assert torch.isfinite(output).all()
+    assert torch.count_nonzero(output[2]) == 0
+    modified = features.detach().clone()
+    modified[0, 1] = 1000
+    modified[2] = 1000
+    changed, _ = adapter(modified, mask)
+    torch.testing.assert_close(changed[0], output[0])
+    assert torch.count_nonzero(changed[2]) == 0
+    output[:2].square().mean().backward()
+    assert adapter.queries.grad.abs().sum() > 0
+    assert adapter.cross_attention.in_proj_weight.grad.abs().sum() > 0
+    assert adapter.spatial_encoder[0].weight.grad.abs().sum() > 0
+    assert adapter.output_projection[1].weight.grad.abs().sum() > 0
+    assert features.grad[0, 0].abs().sum() > 0
+    assert torch.count_nonzero(features.grad[0, 1]) == 0
+    assert torch.isfinite(features.grad).all()
+
+
+def test_resampler_factory_restores_query_count() -> None:
+    config = dict(
+        backend="f3", adapter_variant="resampler", feature_dim=4, lm_hidden_size=12,
+        max_windows=2, pool_size=3, adapter_hidden_size=16, attention_heads=4,
+        transformer_layers=1, resampler_queries=7,
+    )
+    adapter = baselines.build_adapter(config)
+    output, mask = adapter(torch.randn(1, 2, 3, 3, 4), torch.ones(1, 2, dtype=torch.bool))
+    assert output.shape == (1, 7, 12)
+    assert mask.all()
+    restored = baselines.build_adapter(config)
+    restored.load_state_dict(adapter.state_dict(), strict=True)
+    assert adapter.architecture == "legacy"
+    with pytest.raises(ValueError, match="num_queries"):
+        baselines.build_adapter({**config, "resampler_queries": 0})
+
+
+def test_embedding_rms_excludes_masked_event_tokens() -> None:
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device = torch.device("cpu")
+    embedding = torch.nn.Embedding(2, 2)
+    with torch.no_grad():
+        embedding.weight.fill_(4)
+    lm.model = SimpleNamespace(get_input_embeddings=lambda: embedding)
+    lm._prompt_ids = lambda question: torch.tensor([[0, 1]])
+
+    class Adapter(torch.nn.Module):
+        def forward(self, features, mask):
+            return torch.tensor([[[2., 2.], [100., 100.]]]), torch.tensor([[True, False]])
+
+    event_rms, text_rms = lm.embedding_rms(
+        Adapter(), torch.zeros(1, 1), torch.tensor([True]), "question"
+    )
+    assert event_rms == pytest.approx(2)
+    assert text_rms == pytest.approx(4)
+
+
+def test_default_resampler_accepts_24_grid_and_outputs_128_tokens() -> None:
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, lm_hidden_size=12, adapter_hidden_size=8,
+        attention_heads=2, transformer_layers=1,
+    )
+    output, mask = adapter(torch.randn(1, 5, 24, 24, 4), torch.ones(1, 5, dtype=torch.bool))
+    assert output.shape == (1, 128, 12)
+    assert mask.all()
 
 
 def test_grounded_adapter_starts_as_standard_and_learns_visual_skip() -> None:
@@ -84,6 +163,9 @@ def test_f3_loads_compiled_checkpoint_and_uses_clamped_single_window_mode(monkey
     assert extractor.model is original
     assert extractor.preserve_aspect_ratio is True
     assert extractor.reverse_time is True
+    assert extractor.crop_sensor is True
+    assert extractor.pool_mode == "avgmax"
+    assert extractor.pool_size == 24
     assert not original.weight.requires_grad
     centered = F3FeatureExtractor(torch.device("cpu"), center_sensor=True)
     assert centered.preserve_aspect_ratio is False
@@ -122,6 +204,61 @@ def test_f3_aspect_and_polarity_features_preserve_orientation(tmp_path) -> None:
     assert torch.equal(features[..., :2], flipped[..., :2])
     assert torch.equal(features[..., 2], flipped[..., 3])
     assert torch.equal(features[..., 3], flipped[..., 2])
+
+
+def test_f3_sensor_crop_avgmax_and_polarity_grids_align(tmp_path) -> None:
+    class Model:
+        w, h = 8, 4
+
+        def __call__(self, points, counts):
+            return torch.arange(32, dtype=torch.float32).reshape(1, 8, 4, 1)
+
+    path = tmp_path / "events.npy"
+    np.save(path, {
+        "x": np.array([0, 3]), "y": np.array([0, 3]),
+        "t": np.array([0, 1000]), "p": np.array([0, 1]),
+    })
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.model = Model()
+    extractor.device = torch.device("cpu")
+    extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 1, 2
+    extractor.sensor_size = (4, 4)
+    extractor.preserve_aspect_ratio, extractor.polarity_features = True, True
+    extractor.reverse_time, extractor.center_sensor = True, False
+    extractor.crop_sensor, extractor.pool_mode = True, "avgmax"
+    features, mask = extractor.extract(path)
+    assert mask.tolist() == [True]
+    torch.testing.assert_close(features[0, :, :, 0].float(), torch.tensor([[10.5, 12.5], [18.5, 20.5]]))
+    torch.testing.assert_close(features[0, :, :, 1].float(), torch.tensor([[13., 15.], [21., 23.]]))
+    assert features[0, 0, 0, 2] > 0
+    assert features[0, 1, 1, 3] > 0
+    assert features[..., 2:].count_nonzero() == 2
+
+
+def test_f3_sensor_crop_scales_to_downsampled_feature_map(tmp_path) -> None:
+    class Model:
+        w, h = 8, 4
+
+        def __call__(self, points, counts):
+            return torch.arange(8, dtype=torch.float32).reshape(1, 4, 2, 1)
+
+    path = tmp_path / "events.npy"
+    np.save(path, {
+        "x": np.array([0, 3]), "y": np.array([0, 1]),
+        "t": np.array([0, 1000]), "p": np.array([0, 1]),
+    })
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.model = Model()
+    extractor.device = torch.device("cpu")
+    extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 1, 2
+    extractor.sensor_size = (4, 2)
+    extractor.preserve_aspect_ratio, extractor.polarity_features = False, True
+    extractor.reverse_time, extractor.center_sensor = True, True
+    extractor.crop_sensor, extractor.pool_mode = True, "avg"
+    features, _ = extractor.extract(path)
+    torch.testing.assert_close(features[0, :, :, 0].float(), torch.tensor([[2., 3.], [4., 5.]]))
+    assert features[0, 0, 0, 1] > 0
+    assert features[0, 1, 1, 2] > 0
 
 
 def test_f3_reverse_time_reaches_model(tmp_path, monkeypatch) -> None:
@@ -270,9 +407,15 @@ def test_f3_feature_cache_separates_preprocessing_options(tmp_path) -> None:
     assert paths[0] == FeatureCache(SimpleNamespace(**base), tmp_path, tmp_path)._cache_path(example, file)
     fixed = FeatureCache(SimpleNamespace(**base, sensor_size=(640, 480)), tmp_path, tmp_path)
     assert fixed._cache_path(example, file) != paths[0]
+    cropped = FeatureCache(SimpleNamespace(**base, crop_sensor=True), tmp_path, tmp_path)
+    avgmax = FeatureCache(SimpleNamespace(**base, pool_mode="avgmax"), tmp_path, tmp_path)
+    assert len({paths[0], cropped._cache_path(example, file), avgmax._cache_path(example, file)}) == 3
 
 
-def test_trainable_f3_features_preserve_gradients_and_cannot_be_cached(tmp_path) -> None:
+@pytest.mark.parametrize("crop_sensor,pool_mode,expected_grad", [(False, "avg", 4), (True, "avgmax", 8)])
+def test_trainable_f3_features_preserve_gradients_and_cannot_be_cached(
+    tmp_path, crop_sensor, pool_mode, expected_grad,
+) -> None:
     class Model(torch.nn.Module):
         w, h = 2, 2
 
@@ -295,10 +438,11 @@ def test_trainable_f3_features_preserve_gradients_and_cannot_be_cached(tmp_path)
     extractor.preserve_aspect_ratio, extractor.polarity_features = False, False
     extractor.reverse_time = False
     extractor.trainable = True
+    extractor.crop_sensor, extractor.pool_mode = crop_sensor, pool_mode
     features, mask = extractor.extract(event_file)
     assert mask.tolist() == [True, False]
     features.sum().backward()
-    assert extractor.model.scale.grad.item() == pytest.approx(4.0)
+    assert extractor.model.scale.grad.item() == pytest.approx(expected_grad)
     with pytest.raises(ValueError, match="caching"):
         FeatureCache(extractor, tmp_path, tmp_path, enabled=True)
 

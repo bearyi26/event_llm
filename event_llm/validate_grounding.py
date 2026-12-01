@@ -17,7 +17,9 @@ from event_llm.data import (
     read_reviewed_examples,
     select_train_validation_examples,
 )
-from event_llm.models import FeatureCache, GroundedEventAdapter, NemotronLanguageModel
+from event_llm.models import (
+    FeatureCache, GroundedEventAdapter, NemotronLanguageModel, ResamplerEventAdapter,
+)
 
 
 def _token_f1(prediction: str, reference: str) -> float:
@@ -36,8 +38,8 @@ def _class_correct(
     target = indices.get(event_class_id(event_data))
     if target is None:
         return None
-    if not isinstance(adapter, GroundedEventAdapter):
-        raise ValueError("Checkpoint has event classes but no grounded classifier")
+    if not isinstance(adapter, (GroundedEventAdapter, ResamplerEventAdapter)):
+        raise ValueError("Checkpoint has event classes but no event classifier")
     logits = adapter.classify(features.unsqueeze(0).to(device), mask.unsqueeze(0).to(device))[0]
     top = logits.topk(min(5, logits.numel())).indices.tolist()
     return target == top[0], target in top
@@ -93,6 +95,7 @@ def run(args: argparse.Namespace) -> None:
                 raise ValueError("Cannot swap events: all examples use the same event")
             features, mask = cache.get(example)
             swapped, swapped_mask = cache.get(validation[j])
+            event_rms, text_rms = lm.embedding_rms(adapter, features, mask, example.question)
             prediction, _, _ = lm.generate(
                 adapter, features, mask, example.question, max_new_tokens=args.max_new_tokens
             )
@@ -110,6 +113,8 @@ def run(args: argparse.Namespace) -> None:
                 "question": example.question, "reference": example.answer, "prediction": prediction,
                 "matched_loss": matched_loss, "swapped_loss": swapped_loss, "zero_loss": zero_loss,
                 "token_f1": _token_f1(prediction, example.answer),
+                "event_embedding_rms": event_rms, "text_embedding_rms": text_rms,
+                "event_to_text_rms_ratio": event_rms / text_rms,
             }
             if class_indices:
                 correct = _class_correct(adapter, class_indices, example.event_data, features, mask, device)
@@ -134,6 +139,9 @@ def run(args: argparse.Namespace) -> None:
         ),
         "token_f1": statistics.mean(row["token_f1"] for row in rows),
         "unique_prediction_fraction": len({row["prediction"] for row in rows}) / len(rows),
+        "mean_event_embedding_rms": statistics.mean(row["event_embedding_rms"] for row in rows),
+        "mean_text_embedding_rms": statistics.mean(row["text_embedding_rms"] for row in rows),
+        "mean_event_to_text_rms_ratio": statistics.mean(row["event_to_text_rms_ratio"] for row in rows),
     }
     if class_indices:
         classified = [row for row in rows if row["class_top1"] is not None]

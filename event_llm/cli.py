@@ -134,8 +134,8 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--clip-model", default="openai/clip-vit-large-patch14-336")
     train.add_argument("--gradient-accumulation-steps", type=int, default=8)
     train.add_argument(
-        "--micro-batch-size", type=int, default=1,
-        help="Maximum examples per GPU forward pass (autoregressive mode only)",
+        "--micro-batch-size", type=int, default=None,
+        help="Maximum examples per GPU forward pass (default 2 for autoregressive F3, otherwise 1)",
     )
     train.add_argument(
         "--log-every", type=int, default=25,
@@ -159,6 +159,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument("--f3-center-sensor", action="store_true")
     train.add_argument("--f3-polarity-features", action="store_true")
+    train.add_argument("--f3-crop-sensor", action="store_true", help="Crop F3 features to the sensor region (required for F3)")
+    train.add_argument("--f3-pool-mode", choices=("avg", "avgmax"), default=None,
+                       help="Pooling mode (F3 training requires avgmax)")
     train.add_argument(
         "--f3-reverse-time", action=argparse.BooleanOptionalAction, default=None,
         help="Encode F3 timestamps as 1 ms-binned age (default for new F3 runs)",
@@ -166,19 +169,31 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--lm-model", default="nvidia/Nemotron-Labs-Diffusion-3B")
     train.add_argument("--window-ms", type=int, default=20)
     train.add_argument("--max-windows", type=int, default=5)
-    train.add_argument("--pool-size", type=int, default=8)
+    train.add_argument("--pool-size", type=int, default=None, help="F3 grid size (default 24; 8 for other backends)")
     train.add_argument("--adapter-hidden-size", type=int, default=512)
     train.add_argument("--attention-heads", type=int, default=8)
     train.add_argument("--transformer-layers", type=int, default=2)
-    train.add_argument("--adapter-variant", choices=("standard", "grounded"), default="standard")
+    train.add_argument("--adapter-variant", choices=("standard", "grounded", "resampler"), default=None,
+                       help="F3 training requires the resampler")
+    train.add_argument("--resampler-queries", type=int, default=128)
+    train.add_argument(
+        "--resampler-architecture", choices=("legacy", "conv_mlp"), default=None,
+        help="Resampler architecture (default conv_mlp for new runs; warm starts retain their architecture)",
+    )
     train.add_argument("--init-checkpoint", default=None, help="Initialize adapter weights from a checkpoint")
     train.add_argument(
         "--resize-spatial-embeddings", action="store_true",
         help="Interpolate F3 adapter spatial embeddings when warm-starting with a different pool size",
     )
-    train.add_argument("--grounding-loss-weight", type=float, default=0.0)
-    train.add_argument("--grounding-margin", type=float, default=0.1)
-    train.add_argument("--event-class-loss-weight", type=float, default=0.0)
+    train.add_argument(
+        "--grounding-loss-weight", type=float, default=None,
+        help="Ranking-loss weight (default 0.2 for autoregressive F3, otherwise 0; set 0 to disable)",
+    )
+    train.add_argument("--grounding-margin", type=float, default=0.2)
+    train.add_argument(
+        "--event-class-loss-weight", type=float, default=None,
+        help="Weak filename-derived class loss weight (default 0.1 for autoregressive F3, otherwise 0)",
+    )
     train.add_argument("--cache-dir", default="cache/f3")
     train.add_argument("--no-feature-cache", action="store_true")
     train.add_argument("--output-dir", default=None)

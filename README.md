@@ -313,23 +313,38 @@ not guarantee better answers. An existing compatible adapter can be warm-started
 with the polarity option: its two new input weights start at zero. A larger
 `--pool-size` retains a finer spatial grid but increases memory and compute
 substantially. To warm-start an F3 adapter at a different pool size, add
-`--resize-spatial-embeddings`; the learned spatial and position embeddings are
-bilinearly interpolated. A changed grid still requires training and evaluation.
+`--resize-spatial-embeddings`; learned spatial embeddings are bilinearly
+interpolated. A changed grid still requires training and evaluation.
 
-The adapter reduces F3 maps to 8-by-8 spatial tokens per 20 ms window, applies
-a small temporal Transformer, then projects the result into Nemotron's token
-embedding space. Its checkpoint and experiment settings are saved in the
-output directory.
+### Cross-attention resampler
 
-An experimental F3 `--adapter-variant grounded` adds a direct, initially
-zero-valued projection from normalized F3 features to the language-model
-embeddings. It can start from an existing standard F3 adapter using
-`--init-checkpoint RUN_DIR`; this initializes weights only, not the optimizer or
-epoch, and requires compatible architecture and the same fixed test set.
-Use a different output directory.
+F3 training requires sensor-region cropping, average-plus-maximum pooling,
+and the cross-attention resampler. The defaults are a 24-by-24 grid per
+window and 128 learned queries. With five windows, the resampler receives up
+to 2,880 input tokens and returns 128 visual tokens to Nemotron; empty
+windows are masked. Change these sizes with `--pool-size` and
+`--resampler-queries`. Average-plus-maximum pooling doubles the F3 feature
+channels, not the token count.
 
-The optional `--grounding-loss-weight 0.5 --grounding-margin 0.1` adds a
-pairwise loss that encourages a reference answer to be more likely with its
+Fresh F3 resamplers apply three convolutional layers independently to each
+window before cross-attention and use a normalized MLP output projector.
+Checkpoints record `resampler_architecture`. Older checkpoints use the original
+linear projection and no spatial convolutions, and warm starts retain that
+architecture. The architectures are not weight-compatible: use a fresh run
+to train `conv_mlp`, or `--resampler-architecture legacy` for an ablation.
+The convolution operates on the pooled F3 grid, not raw events.
+
+Cropping happens after F3, using the source region implied by the selected
+spatial transform, scaled to the feature-map resolution. Polarity-count maps
+use the same region. Feature caches and checkpoints record the preprocessing.
+F3 and Nemotron remain frozen by default. Train a fresh resampler rather than
+warm-starting a standard or grounded adapter. Existing checkpoints remain
+loadable for evaluation, but new F3 training rejects the old adapter and
+average-only pooling. Improvements are not guaranteed.
+
+Autoregressive F3 training defaults to `--micro-batch-size 2`,
+`--grounding-loss-weight 0.2`, and `--grounding-margin 0.2`. The pairwise
+grounding loss encourages a reference answer to be more likely with its
 own event features than with features from another example in the same
 micro-batch. Pairs with the same event or identical reference answers are
 excluded, as are same-class paths and highly similar answers to the same
@@ -337,19 +352,39 @@ question. Matched and shifted comparisons reuse the same adapter output for
 each event, avoiding independent adapter dropout for the same features.
 This is experimental: different scenes may still share an answer, so false
 negatives are possible. It requires autoregressive mode and a
-micro-batch size of at least two, increases compute and memory use, and does
-not guarantee better predictions. Training loss then includes the ranking
-term; validation loss remains ordinary answer-token cross-entropy.
+micro-batch size of at least two and at least two examples per rank in a full
+gradient accumulation group. Singleton and filtered-out pairs do not contribute
+the ranking term. The loss increases compute and memory use and does not
+guarantee better predictions. Training loss includes the ranking term;
+validation loss remains ordinary answer-token cross-entropy. Use
+`--grounding-loss-weight 0` to disable grounding, including when using
+`--micro-batch-size 1`. Diffusion and non-F3 backends keep grounding disabled
+by default.
 
-For datasets whose event paths encode ImageNet synsets, the grounded adapter
-also supports `--event-class-loss-weight 0.05`. It adds a training-only
-classification objective using class IDs from paths such as
-`n01234567/n01234567_1.npy`; unmatched paths are excluded. The vocabulary
-comes only from the training split, not the test or validation sets. This
-assumes those path labels describe the events and is another experiment, not a
-guarantee of improved question-answering. The classifier is saved with the
-adapter but is not used to generate answers. Its weighted loss is included in
-training loss, but not validation loss.
+Autoregressive F3 training also defaults to an auxiliary event-class loss:
+
+```bash
+--event-class-loss-weight 0.1
+```
+
+`0.1` is an experimental starting point, not an established optimum; pass
+`--event-class-loss-weight 0` to disable it. Other backends and diffusion
+mode default to `0`. Training derives weak synset labels from matching
+`n########/n########_...` event paths, ignores unlabeled rows, and learns the
+classifier and shared resampler using cross-entropy alongside language loss.
+For fresh resamplers, the classifier mean-pools the compressed Transformer
+tokens before the language projector. Thus its gradients train the spatial
+encoder and resampler but not the language projector. Classification uses
+no additional language-model forward pass, although the resampler is run again.
+Labels are assumed to describe the recording and should be verified before use;
+class supervision does not establish that generated answers are grounded.
+The checkpoint stores the training class vocabulary. A resampler checkpoint
+without a classifier can be warm-started using `--init-checkpoint`; the new head
+starts randomly initialized. Use a new output directory. With a saved classifier,
+`validate_grounding` reports top-1 and top-5 accuracy only for validation rows
+whose path-derived classes occur in that training vocabulary.
+Existing checkpoints with classifiers retain their original post-projection
+classifier and cannot be warm-started into the pre-projection classifier.
 
 For one data-parallel training run on both GPUs, use:
 
@@ -388,8 +423,8 @@ tail -f /workspace/event_llm/runs/f3_nemotron_batched_3epochs/progress.jsonl
 `--gradient-accumulation-steps` remains the global number of examples per
 optimizer update, split across ranks; the final incomplete group is retained.
 `--micro-batch-size` is the maximum examples per GPU forward pass, and defaults
-to 1 to preserve existing behavior. For autoregressive training, try 2 and
-increase it if memory and throughput measurements allow. With the default
+to 2 for autoregressive F3 and 1 otherwise. Increase it if memory and
+throughput measurements allow. With the default
 global accumulation of 8 on two GPUs, the largest effective micro-batch per
 GPU is 4. Larger batches can run out of memory depending on answer lengths.
 Diffusion mode currently requires a micro-batch size of 1 because its attention
@@ -432,7 +467,10 @@ python -m event_llm.validate_grounding \
 The output directory must be new. A lower matching loss than shifted loss
 suggests sensitivity to the event, not necessarily correct grounding. The
 median shifted-minus-matched loss shows whether the average is driven by
-outliers. The generated validation JSONL can also be scored with
+outliers. It also measures the RMS of valid event embeddings and actual
+question-token embeddings, reporting per-example values and mean ratios.
+These are magnitude diagnostics, not evidence of semantic alignment.
+The generated validation JSONL can also be scored with
 `event_llm.score_predictions` before selecting a checkpoint; its category is
 `validation`, not a reviewed test category. Scoring sends the validation
 questions, references, and predictions to the provider. The reported unigram
