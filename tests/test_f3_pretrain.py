@@ -14,7 +14,7 @@ from event_llm.data import Example
 from event_llm.f3_pretrain import (
     F3PredictionBatch, UnusablePair, make_prediction_pair, prediction_target, voxel_focal_loss,
 )
-from event_llm.models import F3FeatureExtractor, FeatureCache
+from event_llm.models import F3FeatureExtractor, FeatureCache, f3_batched_spatial_features
 
 
 def _events():
@@ -76,6 +76,92 @@ def test_real_batch_matches_sequential_outputs_and_gradients_without_cross_sampl
     (expected_logits.square().mean() + expected_features.square().mean()).backward()
     for left, right in zip(original.parameters(), batched.parameters()):
         torch.testing.assert_close(left.grad, right.grad, rtol=2e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("window_batch_size", [2, 3])
+@pytest.mark.parametrize("polarity", [False, True])
+def test_joint_f3_window_batches_match_sequential_features_and_gradients(
+    tmp_path, window_batch_size, polarity,
+):
+    event_root = tmp_path / "event_npy"
+    event_root.mkdir()
+    paths = [event_root / "first.npy", event_root / "second.npy"]
+    np.save(paths[0], {
+        "x": np.array([0, 3, 3, 1]), "y": np.array([0, 2, 2, 1]),
+        "t": np.array([0, 1, 41_000, 41_001]), "p": np.array([0, 1, 0, 1]),
+    })
+    np.save(paths[1], {
+        "x": np.array([0, 1, 1]), "y": np.array([0, 1, 1]),
+        "t": np.array([0, 21_000, 21_001]), "p": np.array([1, 0, 1]),
+    })
+    torch.manual_seed(7)
+    original = TinyF3().eval()
+    batched = copy.deepcopy(original)
+
+    def extractor(model):
+        result = F3FeatureExtractor.__new__(F3FeatureExtractor)
+        result.model, result.device = model, torch.device("cpu")
+        result.window_ms, result.max_windows, result.pool_size = 20, 3, 2
+        result.sensor_size = None
+        result.preserve_aspect_ratio, result.center_sensor = True, False
+        result.reverse_time, result.crop_sensor, result.pool_mode = True, True, "avgmax"
+        result.polarity_features, result.trainable = polarity, True
+        return result
+
+    sequential = [extractor(original).extract(path) for path in paths]
+    cache = FeatureCache(extractor(batched), tmp_path, tmp_path / "cache", enabled=False)
+    cache.window_batch_size = window_batch_size
+    examples = [Example(str(i), path.name, "question", "answer") for i, path in enumerate(paths)]
+    actual = cache.get_many(examples)
+    for (expected, expected_mask), (features, mask) in zip(sequential, actual, strict=True):
+        assert torch.equal(mask, expected_mask)
+        torch.testing.assert_close(features, expected, rtol=1e-3, atol=1e-4)
+    sum(features.float().square().sum() for features, _ in sequential).backward()
+    sum(features.float().square().sum() for features, _ in actual).backward()
+    for left, right in zip(original.parameters(), batched.parameters(), strict=True):
+        if left.grad is None:
+            assert right.grad is None
+        else:
+            torch.testing.assert_close(left.grad, right.grad, rtol=2e-3, atol=2e-5)
+
+
+def test_unpooled_f3_window_batches_match_sequential_features_and_gradients(tmp_path):
+    class VgaTinyF3(TinyF3):
+        w, h = 640, 480
+
+        def forward(self, points, counts):
+            return f3_batched_spatial_features(self, points, counts).permute(0, 2, 3, 1)
+
+    path = tmp_path / "events.npy"
+    np.save(path, {
+        "x": np.array([0, 639, 100]), "y": np.array([0, 479, 200]),
+        "t": np.array([0, 1000, 21_000]), "p": np.array([0, 1, 0]),
+    })
+    original = VgaTinyF3().eval()
+    batched = copy.deepcopy(original)
+
+    def extractor(model):
+        result = F3FeatureExtractor.__new__(F3FeatureExtractor)
+        result.model, result.device = model, torch.device("cpu")
+        result.window_ms, result.max_windows, result.pool_size = 20, 2, 24
+        result.sensor_size = (640, 480)
+        result.preserve_aspect_ratio, result.center_sensor = False, False
+        result.reverse_time, result.crop_sensor, result.pool_mode = True, True, "none"
+        result.polarity_features, result.trainable, result.raw_features = False, True, True
+        return result
+
+    expected, expected_mask = extractor(original).extract(path)
+    actual, mask = extractor(batched).extract_batch([path], 2)[0]
+    assert actual.shape == (2, 640, 480, 2)
+    assert torch.equal(mask, expected_mask)
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-4)
+    expected.float().square().sum().backward()
+    actual.float().square().sum().backward()
+    for left, right in zip(original.parameters(), batched.parameters(), strict=True):
+        if left.grad is not None:
+            torch.testing.assert_close(left.grad, right.grad, rtol=2e-3, atol=2e-5)
+        else:
+            assert right.grad is None
 
 
 def test_prediction_pair_has_disjoint_time_intervals_and_centered_coordinates():

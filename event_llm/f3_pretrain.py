@@ -22,7 +22,7 @@ from event_llm.data import (
     load_eventgpt_examples, read_reviewed_examples, resolve_event_path,
     select_train_validation_examples,
 )
-from event_llm.models import F3FeatureExtractor
+from event_llm.models import F3FeatureExtractor, f3_batched_spatial_features
 
 
 class UnusablePair(ValueError):
@@ -51,17 +51,7 @@ class F3PredictionBatch(torch.nn.Module):
         batch_size = counts.numel()
         if batch_size == 1:
             return model(points, counts)
-        encoded = model.multi_hash_encoder(points.unsqueeze(0))[0]
-        x = (points[:, 0] * model.w).round().long().clamp(0, model.w - 1)
-        y = (points[:, 1] * model.h).round().long().clamp(0, model.h - 1)
-        batch = torch.repeat_interleave(
-            torch.arange(batch_size, device=points.device), counts, output_size=len(points),
-        )
-        field = encoded.new_zeros(batch_size, model.w, model.h, encoded.shape[-1])
-        field.index_put_((batch, x, y), encoded, accumulate=True)
-        spatial = field.permute(0, 3, 1, 2)
-        for downsample, stage in zip(model.downsample_layers, model.stages):
-            spatial = stage(downsample(spatial))
+        spatial = f3_batched_spatial_features(model, points, counts)
         features = spatial.permute(0, 2, 3, 1)
         if model.use_decoder_block:
             spatial = model.decoder(spatial)
@@ -287,7 +277,7 @@ def _run(args: argparse.Namespace, device: torch.device, rank: int, world: int) 
     sensor_size = tuple(saved_sensor_size) if saved_sensor_size is not None else None
     extractor = F3FeatureExtractor(
         device, args.f3_model, preserve_aspect_ratio=False, reverse_time=True, center_sensor=True,
-        sensor_size=sensor_size,
+        sensor_size=sensor_size, raw_features=False,
     )
     model = extractor.model
     if model.T != 20:

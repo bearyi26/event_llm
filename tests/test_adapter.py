@@ -79,6 +79,28 @@ def test_resampler_compresses_tokens_masks_windows_and_trains() -> None:
     assert torch.isfinite(features.grad).all()
 
 
+def test_spatial_downsample_preserves_rectangular_grid_and_masks() -> None:
+    adapter = ResamplerEventAdapter(
+        feature_dim=32, lm_hidden_size=12, max_windows=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_queries=5, architecture="spatial_downsample", input_size=(640, 480),
+    ).eval()
+    features = torch.randn(1, 2, 640, 480, 32, requires_grad=True)
+    mask = torch.tensor([[True, False]])
+    seen = []
+    adapter.spatial_encoder.register_forward_hook(lambda _, inputs, output: seen.append(output.shape))
+    out, out_mask = adapter(features, mask)
+    assert seen[0] == (2, 16, 40, 30)
+    assert adapter.spatial_embedding.shape == (1, 1200, 16)
+    assert out.shape == (1, 5, 12) and out_mask.all()
+    out.square().mean().backward()
+    assert adapter.spatial_encoder[0].weight.grad.abs().sum() > 0
+    assert features.grad[0, 0].abs().sum() > 0
+    assert torch.count_nonzero(features.grad[0, 1]) == 0
+    with pytest.raises(ValueError, match="dimensions do not match"):
+        adapter(features[:, :, :480], mask)
+
+
 def test_resampler_factory_restores_query_count() -> None:
     config = dict(
         backend="f3", adapter_variant="resampler", feature_dim=4, lm_hidden_size=12,
@@ -159,7 +181,7 @@ def test_f3_loads_compiled_checkpoint_and_uses_clamped_single_window_mode(monkey
         return torch.compile(original)
 
     monkeypatch.setattr(torch.hub, "load", load)
-    extractor = F3FeatureExtractor(torch.device("cpu"))
+    extractor = F3FeatureExtractor(torch.device("cpu"), model_name="1280x720x20_patchff_ds1_small", raw_features=False)
     assert extractor.model is original
     assert extractor.preserve_aspect_ratio is True
     assert extractor.reverse_time is True
@@ -167,8 +189,58 @@ def test_f3_loads_compiled_checkpoint_and_uses_clamped_single_window_mode(monkey
     assert extractor.pool_mode == "avgmax"
     assert extractor.pool_size == 24
     assert not original.weight.requires_grad
-    centered = F3FeatureExtractor(torch.device("cpu"), center_sensor=True)
+    centered = F3FeatureExtractor(torch.device("cpu"), model_name="1280x720x20_patchff_ds1_small", center_sensor=True, raw_features=False)
     assert centered.preserve_aspect_ratio is False
+
+
+def test_vga_f3_loads_official_weights_and_preserves_native_coordinates(tmp_path, monkeypatch) -> None:
+    class Model(torch.nn.Module):
+        w, h = 640, 480
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.multi_hash_encoder = torch.nn.Module()
+            self.multi_hash_encoder.resolutions = torch.ones(1)
+
+        def forward(self, points, counts):
+            self.points = points.clone()
+            return torch.ones(1, 2, 2, 1)
+
+    original = Model()
+    compiled = torch.compile(original)
+
+    def load(*args, **kwargs):
+        assert kwargs["name"] == "640x480x20_patchff_ds1_small"
+        assert kwargs["pretrained"] is False
+        return compiled
+
+    def load_weights(url, **kwargs):
+        assert url.endswith("/patchff_fulldsec_small_20ms.pth")
+        return {"model": {"_orig_mod.weight": torch.tensor([3.0])}}
+
+    monkeypatch.setattr(torch.hub, "load", load)
+    monkeypatch.setattr(torch.hub, "load_state_dict_from_url", load_weights)
+    extractor = F3FeatureExtractor(torch.device("cpu"), max_windows=1, pool_size=2)
+    assert extractor.model.weight.item() == 3.0
+    assert not extractor.preserve_aspect_ratio
+    path = tmp_path / "events.npy"
+    np.save(path, {
+        "x": np.array([0, 100, 639]), "y": np.array([0, 200, 479]),
+        "t": np.array([0, 1000, 2000]), "p": np.array([0, 1, 0]),
+    })
+    windows = extractor._prepare_windows(path)
+    np.testing.assert_allclose(
+        windows[0][1][:, :2], [[0, 0], [100 / 640, 200 / 480], [639 / 640, 479 / 480]],
+    )
+    assert windows[0][2] == (0.0, 0.0, 1.0, 1.0)
+    extractor.sensor_size = (320, 240)
+    np.save(path, {
+        "x": np.array([100]), "y": np.array([200]),
+        "t": np.array([0]), "p": np.array([0]),
+    })
+    with pytest.raises(ValueError, match="requires a 640x480 sensor"):
+        extractor._prepare_windows(path)
 
 
 def test_f3_aspect_and_polarity_features_preserve_orientation(tmp_path) -> None:
@@ -280,7 +352,7 @@ def test_f3_reverse_time_reaches_model(tmp_path, monkeypatch) -> None:
         "t": np.array([0, 1, 999, 1000, 19_000, 19_999]), "p": np.array([0, 1, 0, 1, 0, 1]),
     })
     monkeypatch.setattr(torch.hub, "load", lambda *args, **kwargs: SimpleNamespace(_orig_mod=Model()))
-    extractor = F3FeatureExtractor(torch.device("cpu"), max_windows=1, pool_size=2)
+    extractor = F3FeatureExtractor(torch.device("cpu"), model_name="1280x720x20_patchff_ds1_small", max_windows=1, pool_size=2, raw_features=False)
     extractor.extract(event_file)
     assert extractor.model.points[:, 2].tolist() == pytest.approx([1.0, 0.95, 0.95, 0.95, 0.05, 0.0])
 
@@ -314,7 +386,8 @@ def test_default_f3_resize_uses_same_scale_on_both_axes(
     })
     monkeypatch.setattr(torch.hub, "load", lambda *args, **kwargs: SimpleNamespace(_orig_mod=Model()))
     extractor = F3FeatureExtractor(
-        torch.device("cpu"), max_windows=1, pool_size=2, sensor_size=source_size,
+        torch.device("cpu"), model_name="1280x720x20_patchff_ds1_small",
+        max_windows=1, pool_size=2, sensor_size=source_size, raw_features=False,
     )
     extractor.extract(path)
     np.testing.assert_allclose(extractor.model.points[:, :2].numpy(), expected, atol=1e-6)
@@ -334,7 +407,7 @@ def test_fixed_sensor_size_keeps_sparse_clip_coordinates_and_checks_bounds(tmp_p
             return torch.ones(1, 2, 2, 1)
 
     monkeypatch.setattr(torch.hub, "load", lambda *args, **kwargs: SimpleNamespace(_orig_mod=Model()))
-    extractor = F3FeatureExtractor(torch.device("cpu"), max_windows=1, pool_size=2)
+    extractor = F3FeatureExtractor(torch.device("cpu"), model_name="1280x720x20_patchff_ds1_small", max_windows=1, pool_size=2, raw_features=False)
     path = tmp_path / "events.npy"
     events = {
         "x": np.array([100, 639]), "y": np.array([100, 479]),

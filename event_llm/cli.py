@@ -149,19 +149,27 @@ def _build_parser() -> argparse.ArgumentParser:
         "--distributed", action="store_true",
         help="Use all torchrun ranks for data-parallel training",
     )
-    train.add_argument("--f3-model", default="1280x720x20_patchff_ds1_small")
+    train.add_argument("--f3-model", default=None, help="F3 model (default: native 640x480; warm starts retain their model)")
     train.add_argument("--finetune-f3", action="store_true", help="Jointly train F3 and the adapter")
+    train.add_argument(
+        "--freeze-f3-epochs", type=int, default=0,
+        help="With --finetune-f3, train the adapter alone for this many epochs before joint training",
+    )
+    train.add_argument(
+        "--f3-window-batch-size", type=int, default=1,
+        help="Maximum F3 windows per forward pass when fine-tuning (default: 1)",
+    )
     train.add_argument("--f3-learning-rate", type=float, default=1e-6)
     train.add_argument("--f3-checkpoint", default=None, help="F3-only pilot checkpoint; trains a fresh adapter")
     train.add_argument(
         "--f3-preserve-aspect-ratio", action=argparse.BooleanOptionalAction, default=None,
-        help="Resize F3 input uniformly to fit the field (default for new F3 runs)",
+        help="Resize F3 input uniformly to fit the field (default for new non-VGA F3 runs)",
     )
     train.add_argument("--f3-center-sensor", action="store_true")
     train.add_argument("--f3-polarity-features", action="store_true")
     train.add_argument("--f3-crop-sensor", action="store_true", help="Crop F3 features to the sensor region (required for F3)")
     train.add_argument("--f3-pool-mode", choices=("avg", "avgmax"), default=None,
-                       help="Pooling mode (F3 training requires avgmax)")
+                       help="Legacy option; F3 training uses unpooled features")
     train.add_argument(
         "--f3-reverse-time", action=argparse.BooleanOptionalAction, default=None,
         help="Encode F3 timestamps as 1 ms-binned age (default for new F3 runs)",
@@ -169,7 +177,7 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--lm-model", default="nvidia/Nemotron-Labs-Diffusion-3B")
     train.add_argument("--window-ms", type=int, default=20)
     train.add_argument("--max-windows", type=int, default=5)
-    train.add_argument("--pool-size", type=int, default=None, help="F3 grid size (default 24; 8 for other backends)")
+    train.add_argument("--pool-size", type=int, default=None, help="Grid size for non-F3 backends (default: 8)")
     train.add_argument("--adapter-hidden-size", type=int, default=512)
     train.add_argument("--attention-heads", type=int, default=8)
     train.add_argument("--transformer-layers", type=int, default=2)
@@ -177,8 +185,8 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="F3 training requires the resampler")
     train.add_argument("--resampler-queries", type=int, default=128)
     train.add_argument(
-        "--resampler-architecture", choices=("legacy", "conv_mlp"), default=None,
-        help="Resampler architecture (default conv_mlp for new runs; warm starts retain their architecture)",
+        "--resampler-architecture", choices=("legacy", "conv_mlp", "spatial_downsample"), default=None,
+        help="F3 resampler architecture (new runs require spatial_downsample)",
     )
     train.add_argument("--init-checkpoint", default=None, help="Initialize adapter weights from a checkpoint")
     train.add_argument(
@@ -207,7 +215,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pretrain.add_argument("--validation-limit", type=int, default=1000)
     pretrain.add_argument("--train-files", type=int, default=5000)
     pretrain.add_argument("--validation-files", type=int, default=128)
-    pretrain.add_argument("--f3-model", default="1280x720x20_patchff_ds1_small")
+    pretrain.add_argument("--f3-model", default="640x480x20_patchff_ds1_small")
     pretrain.add_argument("--encoder-checkpoint", default=None)
     pretrain.add_argument("--objective", choices=("predictive", "joint", "probe"), default="predictive")
     labels = pretrain.add_mutually_exclusive_group()

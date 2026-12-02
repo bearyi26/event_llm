@@ -10,8 +10,8 @@ checkpoint; it is therefore not an exact reproduction of EventGPT.
 ## Requirements
 
 - Python 3.11 or newer
-- NVIDIA GPU with BF16 support recommended; the 3B model fits on one 24 GB GPU
-  for the default adapter training settings.
+- NVIDIA GPU with BF16 support recommended. Memory requirements depend on
+  event counts, window count, micro-batch size, and F3 fine-tuning.
 - EventGPT dataset access accepted on Hugging Face, with the dataset downloaded
   locally. The released dataset is about 107 GB.
 - Hugging Face access to `nvidia/Nemotron-Labs-Diffusion-3B` and acceptance of
@@ -156,14 +156,13 @@ event files. By default only the adapter is optimized; F3 and Nemotron remain fr
 With a fixed seed and dataset availability, training-size subsets are nested
 and validation examples stay fixed across training limits. Wait for the dataset
 download to finish before making final comparisons.
-F3 features are cached under `cache/f3` for reuse across epochs and
-training-size experiments. To bypass that cache, pass `--no-feature-cache`.
+Full-resolution F3 features are recomputed rather than cached to avoid the
+substantial disk space needed for 640-by-480 feature fields.
 Use smaller `--train-limit` and `--validation-limit` values for a smoke run
 while the full dataset is downloading.
 
-For an experimental joint F3 and adapter continuation, add
-`--finetune-f3 --f3-learning-rate 1e-6 --init-checkpoint RUN_DIR` and choose a
-new output directory. Nemotron stays frozen; the F3 future-event prediction
+For experimental joint F3 and adapter training, add `--finetune-f3`.
+Nemotron stays frozen; the F3 future-event prediction
 head is not used by the answer loss. F3 features are recomputed instead of
 cached, and activation checkpointing reduces memory at the cost of extra
 compute. Checkpoints include both `adapter.pt` and `f3.pt`, which must be
@@ -171,6 +170,31 @@ kept with `config.json` for evaluation. Feature caching is disabled for these
 checkpoints, including validation and later training from them. Warm starts
 load weights, not optimizer state. This is a separate experiment from the
 proposal's frozen-F3 baseline and does not guarantee better predictions.
+
+For joint fine-tuning, `--f3-window-batch-size 2` batches up to two nonempty
+event windows through F3 at a time; the default of 1 retains sequential
+processing. This is separate from the example `--micro-batch-size` and global
+gradient accumulation. Window batching is opt-in and requires `--finetune-f3`
+and the supported variable, non-upsampling F3 architecture. It can use
+substantially more GPU memory; test the intended settings on a small training
+run before scaling up, and reduce the window or example batch size if needed.
+It is not guaranteed to improve throughput on every GPU or workload.
+F3 features remain uncached, and numerical results may differ slightly due to
+floating-point accumulation order.
+
+For two-stage training, pass for example
+`--finetune-f3 --epochs 20 --freeze-f3-epochs 5`. Epochs 1–5 train only the
+adapter; epochs 6–20 jointly train the adapter and F3. Stage two starts from
+the **last** stage-one weights, preserving the adapter optimizer state; the F3
+optimizer group is added at the transition. The learning rates remain those
+specified by `--learning-rate` and `--f3-learning-rate`.
+
+The best checkpoint is selected by validation loss across **both** stages, so
+it may come from the frozen stage. `config.json` records its `training_phase`;
+`train_metrics.jsonl` records the phase of each epoch. Frozen-stage checkpoints
+only save F3 weights if an already fine-tuned/adapted encoder was loaded. The
+F3 window-batch option takes effect at the transition, not during the frozen
+stage. Full-resolution features are not cached in either stage.
 
 ### Adapt F3 before freezing it
 
@@ -291,56 +315,34 @@ the previous forward-time convention. Existing checkpoints retain their saved
 convention when evaluated or warm-started; pass `--f3-reverse-time` explicitly
 to warm-start a forward-time adapter with reverse-time inputs instead.
 
-New F3 adapter runs uniformly resize the fixed 640-by-480 source field to fit
-and center it without changing its aspect ratio. Out-of-bounds events raise an
-error. This is resizing, not upstream's native-scale centering.
-Use `--f3-center-sensor` for native-scale centering, or
-`--no-f3-preserve-aspect-ratio` for the previous stretched input. Centering and
-aspect-preserving resizing cannot be enabled together. Existing checkpoints
-retain their saved spatial convention and, when no sensor size was saved,
-their inferred dimensions when evaluated or warm-started.
+Fresh F3 runs default to the official DSEC `640x480x20_patchff_ds1_small`
+configuration and `patchff_fulldsec_small_20ms.pth` checkpoint. The fixed
+640-by-480 sensor maps directly to the F3 field without spatial resizing or
+centering; coordinates are still normalized for F3. Out-of-bounds events raise
+an error. The model weights are downloaded into the PyTorch Hub cache.
 
-Optional F3 input changes can be tested independently:
-
-- `--f3-polarity-features` appends two normalized polarity-count maps to the
-  pooled F3 features. The frozen F3 checkpoint itself remains polarity-blind;
-  the extra maps give the adapter direct access to coarse polarity information.
-
-Polarity features are off by default. Preprocessing options are stored in checkpoint
-configuration and use separate feature-cache entries.
-They change the input distribution, so they require adapter training and do
-not guarantee better answers. An existing compatible adapter can be warm-started
-with the polarity option: its two new input weights start at zero. A larger
-`--pool-size` retains a finer spatial grid but increases memory and compute
-substantially. To warm-start an F3 adapter at a different pool size, add
-`--resize-spatial-embeddings`; learned spatial embeddings are bilinearly
-interpolated. A changed grid still requires training and evaluation.
+The new unpooled architecture requires native VGA F3 features and does not
+support input resizing, polarity-count maps, or the former M3ED model. F3
+pretraining's separate predictive/probe path is unchanged.
 
 ### Cross-attention resampler
 
-F3 training requires sensor-region cropping, average-plus-maximum pooling,
-and the cross-attention resampler. The defaults are a 24-by-24 grid per
-window and 128 learned queries. With five windows, the resampler receives up
-to 2,880 input tokens and returns 128 visual tokens to Nemotron; empty
-windows are masked. Change these sizes with `--pool-size` and
-`--resampler-queries`. Average-plus-maximum pooling doubles the F3 feature
-channels, not the token count.
+Fresh F3 training sends each full **640×480×32** F3 field directly through
+three trainable convolutions: kernel 4/stride 4 to **160×120×128**, then
+kernel 3/stride 2 to **80×60×256**, then kernel 3/stride 2 to
+**40×30×512** (with the default hidden size). There is no fixed F3 pooling.
+The 1,200 spatial tokens per window receive learned spatial and window
+embeddings. Up to 6,000 tokens across five windows are cross-attended by
+128 learned queries; empty windows are masked. Two Transformer layers and an
+MLP produce 128 tokens for Nemotron. `--resampler-queries` changes the query
+count. Do not pass `--pool-size` or `--resampler-architecture conv_mlp` for
+F3 training; this architecture is named `spatial_downsample`.
 
-Fresh F3 resamplers apply three convolutional layers independently to each
-window before cross-attention and use a normalized MLP output projector.
-Checkpoints record `resampler_architecture`. Older checkpoints use the original
-linear projection and no spatial convolutions, and warm starts retain that
-architecture. The architectures are not weight-compatible: use a fresh run
-to train `conv_mlp`, or `--resampler-architecture legacy` for an ablation.
-The convolution operates on the pooled F3 grid, not raw events.
-
-Cropping happens after F3, using the source region implied by the selected
-spatial transform, scaled to the feature-map resolution. Polarity-count maps
-use the same region. Feature caches and checkpoints record the preprocessing.
-F3 and Nemotron remain frozen by default. Train a fresh resampler rather than
-warm-starting a standard or grounded adapter. Existing checkpoints remain
-loadable for evaluation, but new F3 training rejects the old adapter and
-average-only pooling. Improvements are not guaranteed.
+The full fields and larger attention context increase memory and computation.
+Start with a small micro-batch and test GPU capacity. The adapter is trained;
+F3 and Nemotron remain frozen unless `--finetune-f3` is selected for F3.
+This is a new architecture requiring a fresh compatible adapter checkpoint;
+improvements in answer quality are not guaranteed.
 
 Autoregressive F3 training defaults to `--micro-batch-size 2`,
 `--grounding-loss-weight 0.2`, and `--grounding-margin 0.2`. The pairwise
@@ -435,8 +437,8 @@ Rank 0 prints training and validation progress on the first step, every
 and writes the same information to
 `progress.jsonl` in the output directory. It includes examples processed,
 running loss, elapsed time, an estimated remaining time for the current phase,
-and rank 0's allocated and reserved GPU memory. The estimate can vary,
-especially while features are first cached. `train_metrics.jsonl` contains
+and rank 0's allocated and reserved GPU memory. The estimate can vary.
+`train_metrics.jsonl` contains
 epoch summaries. These logs are replaced at the start of a new run; use a
 different output directory for each run. Checkpoints are still saved only
 after an epoch, and training cannot resume an interrupted epoch.
@@ -478,6 +480,22 @@ token F1 is only a lexical proxy, not semantic accuracy;
 inspect the predictions and use independent evaluation for final quality. For
 checkpoints with the auxiliary classifier, the report also includes top-1 and
 top-5 class accuracy on validation paths with a class seen during training.
+
+Plot the epoch losses and, optionally, the grounding loss differences:
+
+```bash
+python -m event_llm.visualize \
+  --metrics runs/f3_nemotron/train_metrics.jsonl \
+  --grounding-predictions runs/f3_nemotron_validation/predictions.jsonl \
+  --output-dir runs/f3_nemotron_plots
+```
+
+Omit `--grounding-predictions` to generate only `training.png`. The grounding
+plot compares swapped and zero-input loss with matched loss for each example;
+positive values indicate sensitivity, not proof of correct reasoning. Training
+loss can include auxiliary terms, while validation loss is answer loss only.
+For raw event-window images, the existing `review` interface renders event
+polarity frames; these are not attention maps or original color images.
 
 ## Baselines and diffusion
 

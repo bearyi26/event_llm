@@ -12,7 +12,7 @@ import torch
 from event_llm.data import CATEGORIES, read_reviewed_examples, resolve_event_path
 from event_llm.baselines import VoxelAdapter, build_adapter, build_extractor, load_finetuned_f3
 from event_llm.models import (
-    DEFAULT_F3_MODEL,
+    LEGACY_F3_MODEL,
     DEFAULT_LM_MODEL,
     FeatureCache,
     NemotronLanguageModel,
@@ -54,7 +54,7 @@ def run_evaluation(args: Any) -> None:
     device = torch.device(
         args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
     )
-    config.setdefault("f3_model", DEFAULT_F3_MODEL)
+    config.setdefault("f3_model", LEGACY_F3_MODEL)
     extractor = build_extractor(config, device)
     load_finetuned_f3(extractor, config, checkpoint_dir)
     if config.get("f3_finetuned", False) and args.use_feature_cache:

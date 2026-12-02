@@ -27,6 +27,8 @@ from event_llm.data import (
 )
 from event_llm.baselines import build_adapter, build_extractor, load_finetuned_f3
 from event_llm.models import (
+    DEFAULT_F3_MODEL,
+    LEGACY_F3_MODEL,
     FeatureCache,
     F3FeatureExtractor,
     GroundedEventAdapter,
@@ -84,7 +86,8 @@ def _batch_loss(
     event_class_loss_weight: float = 0.0,
     event_class_indices: dict[str, int] | None = None,
 ) -> torch.Tensor:
-    items = [feature_cache.get(example) for example in examples]
+    get_many = getattr(feature_cache, "get_many", None)
+    items = get_many(examples) if get_many is not None else [feature_cache.get(example) for example in examples]
     features = torch.stack([item[0] for item in items])
     masks = torch.stack([item[1] for item in items])
     questions = [example.question for example in examples]
@@ -300,15 +303,20 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         args.event_class_loss_weight = 0.1 if default_grounding else 0.0
     if args.adapter_variant is None:
         args.adapter_variant = "resampler" if args.backend == "f3" else "standard"
+    if args.backend == "f3" and args.pool_size is not None and not getattr(args, "_f3_pool_size_defaulted", False):
+        raise ValueError("--pool-size does not apply to unpooled F3 features")
     if args.pool_size is None:
         args.pool_size = 24 if args.backend == "f3" else 8
+        args._f3_pool_size_defaulted = args.backend == "f3"
     if args.f3_pool_mode is None:
-        args.f3_pool_mode = "avgmax" if args.backend == "f3" else "avg"
+        args.f3_pool_mode = "none" if args.backend == "f3" else "avg"
     if args.backend == "f3":
         if args.adapter_variant != "resampler":
             raise ValueError("F3 training requires the resampler adapter")
-        if args.f3_pool_mode != "avgmax":
-            raise ValueError("F3 training requires average-plus-max pooling")
+        if args.f3_polarity_features:
+            raise ValueError("Unpooled F3 features do not support polarity-count maps")
+        if args.f3_pool_mode != "none":
+            raise ValueError("--f3-pool-mode does not apply to unpooled F3 features")
         args.f3_crop_sensor = True
     if (args.epochs <= 0 or args.gradient_accumulation_steps <= 0
             or args.micro_batch_size <= 0 or args.log_every <= 0 or args.pool_size <= 0):
@@ -351,6 +359,16 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("Event class loss requires a grounded or resampler adapter in autoregressive mode")
     if args.finetune_f3 and (args.backend != "f3" or args.mode != "autoregressive"):
         raise ValueError("F3 fine-tuning requires the F3 backend and autoregressive mode")
+    if args.freeze_f3_epochs < 0:
+        raise ValueError("freeze-f3-epochs must be non-negative")
+    if args.freeze_f3_epochs and not args.finetune_f3:
+        raise ValueError("--freeze-f3-epochs requires --finetune-f3")
+    if args.freeze_f3_epochs >= args.epochs and args.freeze_f3_epochs:
+        raise ValueError("freeze-f3-epochs must be smaller than epochs so joint training can occur")
+    if args.f3_window_batch_size <= 0:
+        raise ValueError("F3 window batch size must be positive")
+    if args.f3_window_batch_size > 1 and not args.finetune_f3:
+        raise ValueError("F3 window batching requires --finetune-f3")
     if not math.isfinite(args.f3_learning_rate) or args.f3_learning_rate <= 0:
         raise ValueError("F3 learning rate must be finite and positive")
     _set_seed(args.seed)
@@ -404,12 +422,22 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         source_config = json.loads(
             (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
         )
+    encoder_config = {}
+    if args.f3_checkpoint:
+        encoder_config = json.loads((Path(args.f3_checkpoint) / "config.json").read_text())
+    if args.f3_model is None:
+        args.f3_model = (
+            source_config.get("f3_model", LEGACY_F3_MODEL) if args.init_checkpoint
+            else encoder_config.get("f3_model", DEFAULT_F3_MODEL)
+        )
     resampler_architecture = args.resampler_architecture
     if resampler_architecture is None:
         resampler_architecture = (
             source_config.get("resampler_architecture", "legacy")
-            if args.init_checkpoint else "conv_mlp"
+            if args.init_checkpoint else "spatial_downsample"
         )
+    if args.backend == "f3" and resampler_architecture != "spatial_downsample":
+        raise ValueError("F3 training requires the spatial_downsample architecture and a fresh compatible checkpoint")
     reverse_time = args.f3_reverse_time
     if reverse_time is None:
         reverse_time = (
@@ -423,7 +451,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         elif args.init_checkpoint and args.backend == "f3":
             preserve_aspect_ratio = source_config.get("f3_preserve_aspect_ratio", False)
         else:
-            preserve_aspect_ratio = args.backend == "f3"
+            preserve_aspect_ratio = args.backend == "f3" and args.f3_model != DEFAULT_F3_MODEL
     extractor_config = {
         "backend": args.backend,
         "f3_model": args.f3_model,
@@ -435,6 +463,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "f3_polarity_features": args.f3_polarity_features,
         "f3_crop_sensor": args.f3_crop_sensor,
         "f3_pool_mode": args.f3_pool_mode,
+        "f3_raw_features": args.backend == "f3",
+        "f3_input_size": [640, 480] if args.backend == "f3" else None,
         "f3_reverse_time": reverse_time,
         "f3_center_sensor": args.f3_center_sensor,
         "f3_sensor_size": (
@@ -442,11 +472,9 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             else list(DEFAULT_F3_SENSOR_SIZE) if args.backend == "f3" else None
         ),
     }
-    encoder_config = {}
     if args.f3_checkpoint:
         if args.f3_reverse_time is False:
             raise ValueError("Adapted F3 requires reverse-time encoding")
-        encoder_config = json.loads((Path(args.f3_checkpoint) / "config.json").read_text())
         if encoder_config.get("stage") != "f3-pretraining" or not encoder_config.get("f3_adapted"):
             raise ValueError("--f3-checkpoint requires an adapted F3-only checkpoint")
         if (encoder_config["f3_model"] != args.f3_model
@@ -477,16 +505,22 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if args.finetune_f3:
         if not isinstance(extractor, F3FeatureExtractor):
             raise ValueError("F3 fine-tuning requires an F3 extractor")
-        extractor.enable_training()
-        if rank == 0:
+        if not args.freeze_f3_epochs:
+            extractor.enable_training()
+        if rank == 0 and not args.freeze_f3_epochs:
             print("F3 fine-tuning enabled; feature caching is disabled.", flush=True)
-    cache_enabled = not args.no_feature_cache and not f3_finetuned
+        elif rank == 0:
+            print(f"F3 frozen for {args.freeze_f3_epochs} epochs; feature caching is disabled.", flush=True)
+    cache_enabled = not args.no_feature_cache and not f3_finetuned and args.backend != "f3"
+    if args.backend == "f3" and not args.finetune_f3 and rank == 0:
+        print("Raw F3 feature caching is disabled to avoid large disk usage.", flush=True)
     feature_cache = FeatureCache(
         extractor,
         data_root,
         Path(args.cache_dir),
         enabled=cache_enabled,
     )
+    feature_cache.window_batch_size = args.f3_window_batch_size if not args.freeze_f3_epochs else 1
     validation_cache = feature_cache
     if args.validation_data_root:
         validation_cache = FeatureCache(
@@ -495,10 +529,13 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             Path(args.cache_dir),
             enabled=cache_enabled,
         )
+        validation_cache.window_batch_size = feature_cache.window_batch_size
     language_model = NemotronLanguageModel(args.lm_model, device=device)
 
     with torch.no_grad():
         first_features, _ = feature_cache.get(train_examples[0])
+    feature_dim = int(first_features.shape[-1])
+    del first_features
     if args.event_class_loss_weight:
         event_class_names = sorted({event_class_id(example.event_data) for example in train_examples} - {""})
     elif args.init_checkpoint:
@@ -513,7 +550,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         print(f"Event class supervision: {labeled}/{len(train_examples)} examples, "
               f"{len(event_class_names)} classes", flush=True)
     adapter_config = {
-        "feature_dim": int(first_features.shape[-1]),
+        "feature_dim": feature_dim,
         "lm_hidden_size": language_model.hidden_size,
         "max_windows": args.max_windows,
         "pool_size": args.pool_size,
@@ -572,6 +609,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "micro_batch_size": args.micro_batch_size,
         "learning_rate": args.learning_rate,
         "finetune_f3": args.finetune_f3,
+        "freeze_f3_epochs": args.freeze_f3_epochs,
+        "f3_window_batch_size": args.f3_window_batch_size,
         "f3_finetuned": f3_finetuned,
         "f3_adapted": f3_adapted,
         "f3_checkpoint_sha256": getattr(extractor, "checkpoint_identity", "") if f3_adapted else None,
@@ -599,6 +638,18 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         for epoch in range(1, args.epochs + 1):
             if world_size > 1:
                 dist.barrier()
+            if args.finetune_f3 and args.freeze_f3_epochs and epoch == args.freeze_f3_epochs + 1:
+                extractor.enable_training()
+                f3_parameters = [p for p in extractor.model.parameters() if p.requires_grad]
+                if world_size > 1:
+                    for parameter in f3_parameters:
+                        dist.broadcast(parameter.data, src=0)
+                optimizer.add_param_group({"params": f3_parameters, "lr": args.f3_learning_rate})
+                trainable_parameters.extend(f3_parameters)
+                feature_cache.window_batch_size = args.f3_window_batch_size
+                validation_cache.window_batch_size = args.f3_window_batch_size
+                if rank == 0:
+                    print(f"Epoch {epoch}: F3 unfrozen; joint training started.", flush=True)
             epoch_started = time.perf_counter()
             adapter.train()
             shuffled = list(train_examples)
@@ -679,6 +730,10 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             elapsed = time.perf_counter() - epoch_started
             record = {
                 "epoch": epoch,
+                "training_phase": (
+                    "joint" if args.finetune_f3 and epoch > args.freeze_f3_epochs
+                    else "adapter"
+                ),
                 "train_loss": mean_train_loss,
                 "validation_loss": validation_loss,
                 "elapsed_seconds": elapsed,
@@ -701,10 +756,18 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 _save_checkpoint(
                     output_dir,
                     adapter,
-                    model_config,
+                    {
+                        **model_config,
+                        "training_phase": record["training_phase"],
+                        "f3_finetuned": bool(source_config.get("f3_finetuned", False))
+                        or record["training_phase"] == "joint",
+                    },
                     epoch,
                     validation_loss,
-                    f3_model,
+                    f3_model if (
+                        f3_adapted or source_config.get("f3_finetuned", False)
+                        or record["training_phase"] == "joint"
+                    ) else None,
                 )
 
     if rank == 0:

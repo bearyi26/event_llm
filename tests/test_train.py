@@ -31,6 +31,19 @@ class LanguageModel:
         return adapter(features).square().mean()
 
 
+def test_batch_loss_requests_features_together_when_supported():
+    class BatchedCache(Cache):
+        def get_many(self, examples):
+            self.received = examples
+            return [self.get(example) for example in examples]
+
+    cache = BatchedCache()
+    examples = [Example(str(i), f"{i}.npy", "question", "answer") for i in range(2)]
+    loss = train._batch_loss(examples, cache, LanguageModel(), torch.nn.Linear(1, 1), "autoregressive")
+    assert cache.received == examples
+    assert torch.isfinite(loss)
+
+
 def _configure_fakes(set_attribute) -> None:
     examples = [Example(str(i), f"{i}.npy", "question", "answer") for i in range(8)]
     set_attribute(train, "load_eventgpt_examples", lambda path: examples)
@@ -53,6 +66,17 @@ def _args(tmp_path: Path, output: str):
         "--gradient-accumulation-steps", "4", "--micro-batch-size", "2", "--log-every", "1",
         "--grounding-loss-weight", "0", "--event-class-loss-weight", "0",
     ])
+
+
+@pytest.mark.parametrize(
+    ("size", "error"),
+    [(0, "must be positive"), (2, "requires --finetune-f3")],
+)
+def test_f3_window_batch_settings_are_validated(tmp_path, size, error):
+    args = _args(tmp_path, "invalid")
+    args.f3_window_batch_size = size
+    with pytest.raises(ValueError, match=error):
+        train.run_training(args)
 
 
 def _distributed_worker(rank: int, root: str) -> None:
@@ -190,7 +214,7 @@ def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monke
             pass
 
         def get(self, example):
-            return torch.full((2, 2, 2, 4), float(example.id)), torch.tensor([True, False])
+            return torch.full((2, 640, 480, 4), float(example.id)), torch.tensor([True, False])
 
     class LM:
         hidden_size = 3
@@ -213,18 +237,20 @@ def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monke
     args = _args(tmp_path, "resampler")
     args.event_class_loss_weight = None
     args.resampler_queries = 3
-    args.max_windows, args.pool_size = 2, 2
+    args.max_windows = 2
     args.adapter_hidden_size, args.attention_heads, args.transformer_layers = 8, 2, 1
     train.run_training(args)
     output = tmp_path / "resampler"
     config = json.loads((output / "config.json").read_text())
     assert (config["adapter_variant"], config["resampler_queries"]) == ("resampler", 3)
-    assert config["resampler_architecture"] == "conv_mlp"
+    assert config["resampler_architecture"] == "spatial_downsample"
+    assert config["f3_raw_features"] is True
+    assert config["f3_input_size"] == [640, 480]
     assert config["resampler_classifier_input"] == "latent"
     assert config["event_class_loss_weight"] == pytest.approx(0.1)
     assert len(config["event_class_names"]) == 5
     assert config["f3_crop_sensor"] is True
-    assert config["f3_pool_mode"] == "avgmax"
+    assert config["f3_pool_mode"] == "none"
     adapter = real_build_adapter(config)
     adapter.load_state_dict(torch.load(output / "adapter.pt", weights_only=True), strict=True)
 
@@ -265,6 +291,76 @@ def test_joint_training_updates_and_saves_f3(tmp_path: Path, monkeypatch) -> Non
     assert not torch.equal(state["weight"], torch.ones(1, 1))
 
 
+@pytest.mark.parametrize("best_phase", ["adapter", "joint"])
+def test_two_stage_training_freezes_then_updates_f3_and_saves_best(
+    tmp_path: Path, monkeypatch, best_phase: str,
+) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    observed = []
+
+    class Extractor:
+        def __init__(self):
+            self.model = torch.nn.Linear(1, 1, bias=False)
+            self.model.weight.data.fill_(1)
+            self.model.requires_grad_(False)
+            self.trainable = False
+
+        def enable_training(self):
+            self.trainable = True
+            self.model.requires_grad_(True)
+
+    class TrainCache:
+        def __init__(self, extractor, *args, enabled, **kwargs):
+            assert not enabled
+            self.extractor = extractor
+
+        def get(self, example):
+            return self.extractor.model(torch.tensor([1.0])), torch.tensor([True])
+
+    def batch_loss(examples, cache, lm, adapter, *args):
+        x, _ = cache.get(examples[0])
+        phase = "joint" if cache.extractor.trainable else "adapter"
+        observed.append((phase, torch.is_grad_enabled(), cache.extractor.model.weight.item()))
+        if not torch.is_grad_enabled():
+            return torch.tensor(1.0 if phase == best_phase else 2.0)
+        return (adapter(x) - 3).square().mean()
+
+    monkeypatch.setattr(train, "F3FeatureExtractor", Extractor)
+    monkeypatch.setattr(train, "build_extractor", lambda *args: Extractor())
+    monkeypatch.setattr(train, "FeatureCache", TrainCache)
+    monkeypatch.setattr(train, "_batch_loss", batch_loss)
+    args = _args(tmp_path, "staged")
+    args.finetune_f3, args.freeze_f3_epochs, args.epochs = True, 1, 2
+    args.f3_learning_rate = 0.1
+    train.run_training(args)
+
+    frozen = [weight for phase, _, weight in observed if phase == "adapter"]
+    joint = [weight for phase, _, weight in observed if phase == "joint"]
+    assert frozen and all(weight == 1 for weight in frozen)
+    assert joint[0] == 1 and joint[-1] != 1
+    output = tmp_path / "staged"
+    records = [json.loads(line) for line in (output / "train_metrics.jsonl").read_text().splitlines()]
+    assert [record["training_phase"] for record in records] == ["adapter", "joint"]
+    config = json.loads((output / "config.json").read_text())
+    assert config["training_phase"] == best_phase
+    assert config["f3_finetuned"] is (best_phase == "joint")
+    assert (output / "f3.pt").exists() is (best_phase == "joint")
+
+
+@pytest.mark.parametrize(
+    ("finetune", "freeze_epochs", "epochs", "message"),
+    [(False, 1, 2, "requires --finetune-f3"), (True, 2, 2, "smaller than epochs"),
+     (True, -1, 2, "non-negative")],
+)
+def test_invalid_two_stage_settings(tmp_path, finetune, freeze_epochs, epochs, message):
+    args = _args(tmp_path, "invalid")
+    args.finetune_f3, args.freeze_f3_epochs, args.epochs = finetune, freeze_epochs, epochs
+    with pytest.raises(ValueError, match=message):
+        train.run_training(args)
+
+
 def test_reverse_time_is_stored_in_checkpoint_config(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
@@ -276,15 +372,16 @@ def test_reverse_time_is_stored_in_checkpoint_config(tmp_path: Path, monkeypatch
     config = json.loads((tmp_path / "reverse-time" / "config.json").read_text())
     assert seen[0]["f3_reverse_time"] is True
     assert config["f3_reverse_time"] is True
-    assert seen[0]["f3_preserve_aspect_ratio"] is True
-    assert config["f3_preserve_aspect_ratio"] is True
+    assert seen[0]["f3_model"] == "640x480x20_patchff_ds1_small"
+    assert seen[0]["f3_preserve_aspect_ratio"] is False
+    assert config["f3_preserve_aspect_ratio"] is False
     assert seen[0]["f3_sensor_size"] == [640, 480]
     assert config["f3_sensor_size"] == [640, 480]
     assert config["adapter_variant"] == "resampler"
     assert config["resampler_queries"] == 128
     assert config["pool_size"] == 24
     assert config["f3_crop_sensor"] is True
-    assert config["f3_pool_mode"] == "avgmax"
+    assert config["f3_pool_mode"] == "none"
 
 
 @pytest.mark.parametrize(
@@ -292,7 +389,8 @@ def test_reverse_time_is_stored_in_checkpoint_config(tmp_path: Path, monkeypatch
     [
         ("--adapter-variant standard", "requires the resampler"),
         ("--adapter-variant grounded", "requires the resampler"),
-        ("--f3-pool-mode avg", "requires average-plus-max"),
+        ("--f3-pool-mode avg", "does not apply"),
+        ("--pool-size 24", "does not apply"),
     ],
 )
 def test_f3_training_rejects_nonmandatory_architecture(tmp_path: Path, option: str, message: str) -> None:
@@ -300,6 +398,7 @@ def test_f3_training_rejects_nonmandatory_architecture(tmp_path: Path, option: s
     parsed = _build_parser().parse_args(["train", *option.split()])
     args.adapter_variant = parsed.adapter_variant
     args.f3_pool_mode = parsed.f3_pool_mode
+    args.pool_size = parsed.pool_size
     with pytest.raises(ValueError, match=message):
         train.run_training(args)
 
@@ -335,7 +434,7 @@ def test_training_resolves_spatial_convention(
     if source is not None:
         checkpoint = tmp_path / "source"
         checkpoint.mkdir()
-        (checkpoint / "config.json").write_text(json.dumps(source))
+        (checkpoint / "config.json").write_text(json.dumps({**source, "resampler_architecture": "spatial_downsample"}))
         args.init_checkpoint = str(checkpoint)
     train.run_training(args)
     config = json.loads((tmp_path / "run" / "config.json").read_text())
@@ -347,6 +446,26 @@ def test_training_resolves_spatial_convention(
         assert config["pool_size"] == 8
         assert config["f3_crop_sensor"] is False
         assert config["f3_pool_mode"] == "avg"
+
+
+def test_warm_start_retains_saved_f3_model_by_default(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    monkeypatch.setattr(train, "_initialize_adapter", lambda *args: None)
+    checkpoint = tmp_path / "source"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({
+        "f3_model": "1280x720x20_patchff_ds1_small",
+        "f3_preserve_aspect_ratio": True,
+        "resampler_architecture": "spatial_downsample",
+    }))
+    args = _args(tmp_path, "run")
+    args.init_checkpoint = str(checkpoint)
+    train.run_training(args)
+    config = json.loads((tmp_path / "run" / "config.json").read_text())
+    assert config["f3_model"] == "1280x720x20_patchff_ds1_small"
+    assert config["f3_preserve_aspect_ratio"] is True
 
 
 def test_explicit_center_and_resize_are_mutually_exclusive(tmp_path: Path) -> None:
@@ -373,7 +492,7 @@ def test_adapted_f3_keeps_centered_geometry(
     checkpoint.mkdir()
     (checkpoint / "config.json").write_text(json.dumps({
         "stage": "f3-pretraining", "f3_adapted": True,
-        "f3_model": args.f3_model, "window_ms": args.window_ms,
+        "f3_model": "640x480x20_patchff_ds1_small", "window_ms": args.window_ms,
         "f3_sensor_size": sensor_size,
         "test_sha256": hashlib.sha256(b"test").hexdigest(),
         "validation_ids_sha256": hashlib.sha256(json.dumps(["5", "6", "7"]).encode()).hexdigest(),
@@ -420,7 +539,7 @@ def test_training_resolves_time_convention(
     if source is not None:
         checkpoint = tmp_path / "source"
         checkpoint.mkdir()
-        (checkpoint / "config.json").write_text(json.dumps(source))
+        (checkpoint / "config.json").write_text(json.dumps({**source, "resampler_architecture": "spatial_downsample"}))
         args.init_checkpoint = str(checkpoint)
     train.run_training(args)
     config = json.loads((tmp_path / "run" / "config.json").read_text())

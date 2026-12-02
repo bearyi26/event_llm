@@ -20,7 +20,9 @@ from event_llm.data import (
 )
 
 
-DEFAULT_F3_MODEL = "1280x720x20_patchff_ds1_small"
+LEGACY_F3_MODEL = "1280x720x20_patchff_ds1_small"
+DEFAULT_F3_MODEL = "640x480x20_patchff_ds1_small"
+VGA_F3_CHECKPOINT = "https://richeek-penn.s3.amazonaws.com/prolev/ff/patchff_fulldsec_small_20ms.pth"
 DEFAULT_LM_MODEL = "nvidia/Nemotron-Labs-Diffusion-3B"
 
 
@@ -31,6 +33,26 @@ class FeatureExtractor(Protocol):
     pool_size: int
 
     def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def f3_batched_spatial_features(
+    model: nn.Module, points: torch.Tensor, counts: torch.Tensor,
+) -> torch.Tensor:
+    if (not model.variable_mode or model.use_upsampling or model.run_downsampled is not None
+            or getattr(model, "hashed_feats", None) is not None):
+        raise ValueError("F3 window batching requires the published variable, non-upsampling architecture")
+    encoded = model.multi_hash_encoder(points.unsqueeze(0))[0]
+    x = (points[:, 0] * model.w).round().long().clamp(0, model.w - 1)
+    y = (points[:, 1] * model.h).round().long().clamp(0, model.h - 1)
+    batch = torch.repeat_interleave(
+        torch.arange(counts.numel(), device=points.device), counts, output_size=len(points),
+    )
+    field = encoded.new_zeros(counts.numel(), model.w, model.h, encoded.shape[-1])
+    field.index_put_((batch, x, y), encoded, accumulate=True)
+    spatial = field.permute(0, 3, 1, 2)
+    for downsample, stage in zip(model.downsample_layers, model.stages, strict=True):
+        spatial = stage(downsample(spatial))
+    return spatial
 
 
 class F3FeatureExtractor:
@@ -48,24 +70,32 @@ class F3FeatureExtractor:
         sensor_size: tuple[int, int] | None = DEFAULT_F3_SENSOR_SIZE,
         crop_sensor: bool = True,
         pool_mode: str = "avgmax",
+        raw_features: bool = True,
     ) -> None:
         self.device = device
         self.model_name = model_name
         self.window_ms = window_ms
         self.max_windows = max_windows
         self.pool_size = pool_size
-        self.preserve_aspect_ratio = not center_sensor if preserve_aspect_ratio is None else preserve_aspect_ratio
+        self.preserve_aspect_ratio = (
+            not center_sensor and model_name != DEFAULT_F3_MODEL
+            if preserve_aspect_ratio is None else preserve_aspect_ratio
+        )
         self.polarity_features = polarity_features
         self.reverse_time = reverse_time
         self.center_sensor = center_sensor
         self.sensor_size = sensor_size
         self.crop_sensor = crop_sensor
         self.pool_mode = pool_mode
+        self.raw_features = raw_features
         self.checkpoint_identity = ""
         if center_sensor and self.preserve_aspect_ratio:
             raise ValueError("Sensor centering and aspect-ratio scaling are mutually exclusive")
-        if pool_mode not in ("avg", "avgmax"):
+        if pool_mode not in ("avg", "avgmax") and not (raw_features and pool_mode == "none"):
             raise ValueError("F3 pool mode must be avg or avgmax")
+        if raw_features and (model_name != DEFAULT_F3_MODEL or polarity_features
+                             or sensor_size != (640, 480) or self.preserve_aspect_ratio):
+            raise ValueError("Raw F3 features require native 640x480 VGA input without polarity maps or resizing")
         self.trainable = False
         # F3 creates unregistered tensors on the current CUDA device at initialization.
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
@@ -73,12 +103,17 @@ class F3FeatureExtractor:
                 "grasp-lyrl/fast-feature-fields",
                 "f3",
                 name=model_name,
-                pretrained=True,
+                pretrained=model_name != DEFAULT_F3_MODEL,
                 compile=True,
                 return_feat=True,
                 return_logits=False,
                 single_batch_mode=True,
             )
+            if model_name == DEFAULT_F3_MODEL:
+                weights = torch.hub.load_state_dict_from_url(
+                    VGA_F3_CHECKPOINT, map_location="cpu", weights_only=True,
+                )
+                model.load_state_dict(weights["model"], strict=True)
         # The published checkpoint has torch.compile's _orig_mod prefix.
         self.model = model._orig_mod.to(device)
         self.model.multi_hash_encoder.resolutions = (
@@ -96,7 +131,7 @@ class F3FeatureExtractor:
         if hasattr(self.model, "decoder"):
             self.model.decoder.requires_grad_(False)
 
-    def _pooled_features(
+    def _window_features(
         self, points: torch.Tensor, event_counts: torch.Tensor,
         region: tuple[float, float, float, float] | None,
     ) -> tuple[torch.Tensor, tuple[float, float, float, float]]:
@@ -108,6 +143,15 @@ class F3FeatureExtractor:
                 "F3 must return a rank-4 feature tensor when return_feat=True; "
                 f"received {type(features).__name__}"
             )
+        if getattr(self, "raw_features", False):
+            if tuple(features.shape[1:3]) != (640, 480):
+                raise ValueError("Raw F3 features must have spatial dimensions 640x480")
+            return features[0], (0.0, 0.0, 1.0, 1.0)
+        return self._pool_field(features, region)
+
+    def _pool_field(
+        self, features: torch.Tensor, region: tuple[float, float, float, float] | None,
+    ) -> tuple[torch.Tensor, tuple[float, float, float, float]]:
         size_x, size_y = features.shape[1:3]
         left, top, right, bottom = 0, 0, size_x, size_y
         if region is not None:
@@ -125,10 +169,16 @@ class F3FeatureExtractor:
             )
         return pooled[0].permute(1, 2, 0), (left / size_x, top / size_y, right / size_x, bottom / size_y)
 
-    def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
+    def _prepare_windows(
+        self, event_file: Path,
+    ) -> list[tuple[int, np.ndarray, tuple[float, float, float, float] | None]]:
         event_data = load_event_stream(event_file)
         sensor_size = getattr(self, "sensor_size", None)
         width, height = event_sensor_size(event_data, sensor_size)
+        if (getattr(self, "model_name", None) == DEFAULT_F3_MODEL
+                and not self.preserve_aspect_ratio and not self.center_sensor
+                and (width, height) != (self.model.w, self.model.h)):
+            raise ValueError("Native VGA F3 input requires a 640x480 sensor")
         windows = make_event_windows(
             event_data,
             window_ms=self.window_ms,
@@ -136,33 +186,64 @@ class F3FeatureExtractor:
             f3_reverse_time=self.reverse_time,
             sensor_size=sensor_size,
         )
+        prepared = []
+        for index, window in enumerate(windows):
+            if not window.has_events:
+                continue
+            centered = getattr(self, "center_sensor", False)
+            points_array = window.points.copy() if self.preserve_aspect_ratio or centered else window.points
+            region = (0.0, 0.0, 1.0, 1.0)
+            if centered:
+                width, height, x, y = f3_sensor_geometry(
+                    event_data, self.model.w, self.model.h, sensor_size,
+                )
+                points_array[:, 0] = (points_array[:, 0] * width + x) / self.model.w
+                points_array[:, 1] = (points_array[:, 1] * height + y) / self.model.h
+                region = (x / self.model.w, y / self.model.h,
+                          (x + width) / self.model.w, (y + height) / self.model.h)
+            if self.preserve_aspect_ratio:
+                ratio = (width / height) / (self.model.w / self.model.h)
+                axis, scale = (0, ratio) if ratio <= 1 else (1, 1 / ratio)
+                points_array[:, axis] = points_array[:, axis] * scale + (1 - scale) / 2
+                if axis == 0:
+                    region = ((1 - scale) / 2, 0.0, (1 + scale) / 2, 1.0)
+                else:
+                    region = (0.0, (1 - scale) / 2, 1.0, (1 + scale) / 2)
+            prepared.append((index, points_array, region if getattr(self, "crop_sensor", False) else None))
+        if not prepared:
+            raise RuntimeError(f"No non-empty event windows found in {event_file}")
+        return prepared
+
+    def _add_polarity(
+        self, pooled: torch.Tensor, points_array: np.ndarray,
+        bounds: tuple[float, float, float, float],
+    ) -> torch.Tensor:
+        if not self.polarity_features:
+            return pooled
+        x = np.clip(
+            ((points_array[:, 0] - bounds[0]) / (bounds[2] - bounds[0]) * self.pool_size).astype(np.int64),
+            0, self.pool_size - 1,
+        )
+        y = np.clip(
+            ((points_array[:, 1] - bounds[1]) / (bounds[3] - bounds[1]) * self.pool_size).astype(np.int64),
+            0, self.pool_size - 1,
+        )
+        polarity = points_array[:, 3].astype(np.int64)
+        indices = (x * self.pool_size + y) * 2 + polarity
+        counts = np.bincount(indices, minlength=self.pool_size * self.pool_size * 2)
+        counts = counts.reshape(self.pool_size, self.pool_size, 2)
+        counts = np.log1p(counts) / np.log1p(len(points_array))
+        polarity_grid = torch.from_numpy(counts).to(device=pooled.device, dtype=pooled.dtype)
+        return torch.cat((pooled, polarity_grid), dim=-1)
+
+    def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
+        windows = self._prepare_windows(event_file)
         feature_rows: list[torch.Tensor | None] = [None] * self.max_windows
         feature_dim: int | None = None
 
         trainable = getattr(self, "trainable", False)
         with nullcontext() if trainable else torch.inference_mode():
-            for index, window in enumerate(windows):
-                if not window.has_events:
-                    continue
-                centered = getattr(self, "center_sensor", False)
-                points_array = window.points.copy() if self.preserve_aspect_ratio or centered else window.points
-                region = (0.0, 0.0, 1.0, 1.0)
-                if centered:
-                    width, height, x, y = f3_sensor_geometry(
-                        event_data, self.model.w, self.model.h, sensor_size,
-                    )
-                    points_array[:, 0] = (points_array[:, 0] * width + x) / self.model.w
-                    points_array[:, 1] = (points_array[:, 1] * height + y) / self.model.h
-                    region = (x / self.model.w, y / self.model.h,
-                              (x + width) / self.model.w, (y + height) / self.model.h)
-                if self.preserve_aspect_ratio:
-                    ratio = (width / height) / (self.model.w / self.model.h)
-                    axis, scale = (0, ratio) if ratio <= 1 else (1, 1 / ratio)
-                    points_array[:, axis] = points_array[:, axis] * scale + (1 - scale) / 2
-                    if axis == 0:
-                        region = ((1 - scale) / 2, 0.0, (1 + scale) / 2, 1.0)
-                    else:
-                        region = (0.0, (1 - scale) / 2, 1.0, (1 + scale) / 2)
+            for index, points_array, region in windows:
                 points = torch.from_numpy(points_array).to(self.device)
                 event_counts = torch.tensor(
                     [points.shape[0]],
@@ -170,33 +251,15 @@ class F3FeatureExtractor:
                     device=self.device,
                 )
                 if trainable and torch.is_grad_enabled():
-                    pooled, bounds = checkpoint(
-                        self._pooled_features, points, event_counts,
-                        region if getattr(self, "crop_sensor", False) else None,
+                    field, bounds = checkpoint(
+                        self._window_features, points, event_counts, region,
                         use_reentrant=False,
                     )
                 else:
-                    pooled, bounds = self._pooled_features(
-                        points, event_counts, region if getattr(self, "crop_sensor", False) else None,
-                    )
-                if self.polarity_features:
-                    x = np.clip(
-                        ((points_array[:, 0] - bounds[0]) / (bounds[2] - bounds[0]) * self.pool_size).astype(np.int64),
-                        0, self.pool_size - 1,
-                    )
-                    y = np.clip(
-                        ((points_array[:, 1] - bounds[1]) / (bounds[3] - bounds[1]) * self.pool_size).astype(np.int64),
-                        0, self.pool_size - 1,
-                    )
-                    polarity = points_array[:, 3].astype(np.int64)
-                    indices = (x * self.pool_size + y) * 2 + polarity
-                    counts = np.bincount(indices, minlength=self.pool_size * self.pool_size * 2)
-                    counts = counts.reshape(self.pool_size, self.pool_size, 2)
-                    counts = np.log1p(counts) / np.log1p(len(points_array))
-                    polarity_grid = torch.from_numpy(counts).to(device=pooled.device, dtype=pooled.dtype)
-                    pooled = torch.cat((pooled, polarity_grid), dim=-1)
-                feature_dim = pooled.shape[-1]
-                feature_rows[index] = pooled.to(torch.float16) if trainable else pooled.cpu().to(torch.float16)
+                    field, bounds = self._window_features(points, event_counts, region)
+                field = self._add_polarity(field, points_array, bounds)
+                feature_dim = field.shape[-1]
+                feature_rows[index] = field.to(torch.float16) if trainable else field.cpu().to(torch.float16)
 
         if feature_dim is None:
             raise RuntimeError(f"No non-empty event windows found in {event_file}")
@@ -211,6 +274,57 @@ class F3FeatureExtractor:
         )
         return features, window_mask
 
+    def _window_features_batch(
+        self, points: torch.Tensor, counts: torch.Tensor,
+        regions: list[tuple[float, float, float, float] | None],
+    ) -> tuple[torch.Tensor, list[tuple[float, float, float, float]]]:
+        if counts.numel() == 1:
+            field, bounds = self._window_features(points, counts, regions[0])
+            return field.unsqueeze(0), [bounds]
+        fields = f3_batched_spatial_features(self.model, points, counts).permute(0, 2, 3, 1)
+        if getattr(self, "raw_features", False):
+            if tuple(fields.shape[1:3]) != (640, 480):
+                raise ValueError("Raw F3 features must have spatial dimensions 640x480")
+            return fields, [(0.0, 0.0, 1.0, 1.0)] * len(regions)
+        outputs = [self._pool_field(fields[i:i + 1], region) for i, region in enumerate(regions)]
+        return torch.stack([item[0] for item in outputs]), [item[1] for item in outputs]
+
+    def extract_batch(
+        self, event_files: list[Path], window_batch_size: int,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        if window_batch_size <= 0:
+            raise ValueError("F3 window batch size must be positive")
+        prepared = [self._prepare_windows(path) for path in event_files]
+        windows = [
+            (example, index, points, region)
+            for example, sample in enumerate(prepared)
+            for index, points, region in sample
+        ]
+        rows: list[list[torch.Tensor | None]] = [
+            [None] * self.max_windows for _ in event_files
+        ]
+        trainable = getattr(self, "trainable", False)
+        with nullcontext() if trainable else torch.inference_mode():
+            for start in range(0, len(windows), window_batch_size):
+                group = windows[start:start + window_batch_size]
+                points = torch.from_numpy(np.concatenate([item[2] for item in group])).to(self.device)
+                counts = torch.tensor([len(item[2]) for item in group], dtype=torch.long, device=self.device)
+                regions = [item[3] for item in group]
+                if trainable and torch.is_grad_enabled():
+                    fields, bounds = checkpoint(self._window_features_batch, points, counts, regions, use_reentrant=False)
+                else:
+                    fields, bounds = self._window_features_batch(points, counts, regions)
+                for i, (example, index, points_array, _) in enumerate(group):
+                    result = self._add_polarity(fields[i], points_array, bounds[i])
+                    rows[example][index] = result.to(torch.float16) if trainable else result.cpu().to(torch.float16)
+        results = []
+        for sample in rows:
+            valid = next(row for row in sample if row is not None)
+            features = torch.stack([row if row is not None else torch.zeros_like(valid) for row in sample])
+            mask = torch.tensor([row is not None for row in sample], dtype=torch.bool, device=features.device)
+            results.append((features, mask))
+        return results
+
 
 class FeatureCache:
     def __init__(
@@ -224,6 +338,7 @@ class FeatureCache:
         self.data_root = data_root
         self.cache_dir = cache_dir
         self.enabled = enabled
+        self.window_batch_size = 1
         if enabled and getattr(extractor, "trainable", False):
             raise ValueError("Feature caching cannot be used while F3 is trainable")
 
@@ -239,6 +354,8 @@ class FeatureCache:
             str(stat.st_size),
             str(stat.st_mtime_ns),
         ]
+        if getattr(self.extractor, "raw_features", False):
+            identity.append("f3-native-raw-features-v1")
         if getattr(self.extractor, "preserve_aspect_ratio", False):
             identity.append("preserve-aspect-ratio-v1")
         if getattr(self.extractor, "polarity_features", False):
@@ -280,6 +397,17 @@ class FeatureCache:
             )
             os.replace(temporary_file, cache_file)
         return features, window_mask
+
+    def get_many(self, examples: list[Example]) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        if self.window_batch_size == 1 or not isinstance(self.extractor, F3FeatureExtractor):
+            return [self.get(example) for example in examples]
+        if self.enabled or not self.extractor.trainable:
+            raise ValueError("F3 window batching requires uncached, trainable F3")
+        event_files = [resolve_event_path(self.data_root, example.event_data) for example in examples]
+        for event_file in event_files:
+            if not event_file.is_file():
+                raise FileNotFoundError(f"Event data is missing: {event_file}")
+        return self.extractor.extract_batch(event_files, self.window_batch_size)
 
 
 class EventAdapter(nn.Module):
@@ -384,6 +512,7 @@ class ResamplerEventAdapter(nn.Module):
         num_event_classes: int = 0,
         architecture: str = "conv_mlp",
         classifier_input: str = "latent",
+        input_size: tuple[int, int] | None = None,
     ) -> None:
         super().__init__()
         if num_queries <= 0 or transformer_layers <= 0:
@@ -392,7 +521,7 @@ class ResamplerEventAdapter(nn.Module):
             raise ValueError("num_event_classes must be non-negative")
         if attention_heads <= 0 or adapter_hidden_size % attention_heads:
             raise ValueError("adapter_hidden_size must be divisible by positive attention_heads")
-        if architecture not in ("legacy", "conv_mlp"):
+        if architecture not in ("legacy", "conv_mlp", "spatial_downsample"):
             raise ValueError(f"Unknown resampler architecture: {architecture!r}")
         if classifier_input not in ("latent", "projected"):
             raise ValueError(f"Unknown resampler classifier input: {classifier_input!r}")
@@ -401,6 +530,14 @@ class ResamplerEventAdapter(nn.Module):
         self.num_queries = num_queries
         self.architecture = architecture
         self.classifier_input = classifier_input
+        if architecture == "spatial_downsample":
+            if input_size != (640, 480):
+                raise ValueError("Spatial downsampling requires 640x480 F3 features")
+            self.input_size = input_size
+            self.grid_size = (40, 30)
+        else:
+            self.input_size = (pool_size, pool_size)
+            self.grid_size = (pool_size, pool_size)
         if architecture == "legacy":
             self.input_projection = nn.Sequential(
                 nn.Linear(feature_dim, adapter_hidden_size),
@@ -408,16 +545,17 @@ class ResamplerEventAdapter(nn.Module):
             )
         else:
             self.spatial_encoder = nn.Sequential(
-                nn.Conv2d(feature_dim, 128, 3, padding=1),
+                nn.Conv2d(feature_dim, 128, 4, stride=4) if architecture == "spatial_downsample"
+                else nn.Conv2d(feature_dim, 128, 3, padding=1),
                 nn.GroupNorm(8, 128),
                 nn.GELU(),
-                nn.Conv2d(128, 256, 3, padding=1),
+                nn.Conv2d(128, 256, 3, stride=2 if architecture == "spatial_downsample" else 1, padding=1),
                 nn.GroupNorm(8, 256),
                 nn.GELU(),
-                nn.Conv2d(256, adapter_hidden_size, 3, padding=1),
+                nn.Conv2d(256, adapter_hidden_size, 3, stride=2 if architecture == "spatial_downsample" else 1, padding=1),
             )
         self.spatial_embedding = nn.Parameter(
-            torch.empty(1, pool_size * pool_size, adapter_hidden_size)
+            torch.empty(1, self.grid_size[0] * self.grid_size[1], adapter_hidden_size)
         )
         self.window_embedding = nn.Embedding(max_windows, adapter_hidden_size)
         self.queries = nn.Parameter(torch.empty(1, num_queries, adapter_hidden_size))
@@ -459,19 +597,23 @@ class ResamplerEventAdapter(nn.Module):
         self, features: torch.Tensor, window_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if features.ndim != 5:
-            raise ValueError("features must have shape (batch, windows, grid, grid, channels)")
+            raise ValueError("features must have shape (batch, windows, width, height, channels)")
         batch, windows, height, width, channels = features.shape
-        if (windows, height, width) != (self.max_windows, self.pool_size, self.pool_size):
+        if (windows, height, width) != (self.max_windows, *self.input_size):
             raise ValueError("feature tensor dimensions do not match this adapter")
         if window_mask.shape != (batch, self.max_windows):
             raise ValueError("window_mask must have shape (batch, max_windows)")
-        tokens_per_window = self.pool_size * self.pool_size
+        tokens_per_window = self.grid_size[0] * self.grid_size[1]
         token_mask = window_mask.bool().repeat_interleave(tokens_per_window, dim=1)
         if self.architecture == "legacy":
             tokens = self.input_projection(features.reshape(batch, -1, channels).float())
         else:
             spatial = features.reshape(batch * windows, height, width, channels).permute(0, 3, 1, 2)
-            tokens = self.spatial_encoder(spatial.float()).permute(0, 2, 3, 1).reshape(batch, -1, self.spatial_embedding.shape[-1])
+            if self.architecture == "spatial_downsample" and torch.is_grad_enabled():
+                spatial = checkpoint(self.spatial_encoder, spatial.float(), use_reentrant=False)
+            else:
+                spatial = self.spatial_encoder(spatial.float())
+            tokens = spatial.permute(0, 2, 3, 1).reshape(batch, -1, self.spatial_embedding.shape[-1])
         window_ids = torch.arange(windows, device=features.device).repeat_interleave(tokens_per_window)
         tokens = tokens + self.window_embedding(window_ids).unsqueeze(0)
         tokens = tokens + self.spatial_embedding.repeat(1, windows, 1)
