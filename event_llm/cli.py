@@ -176,7 +176,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument("--lm-model", default="nvidia/Nemotron-Labs-Diffusion-3B")
     train.add_argument("--window-ms", type=int, default=20)
-    train.add_argument("--max-windows", type=int, default=5)
+    train.add_argument(
+        "--max-windows", type=int, default=None,
+        help="Maximum event windows (default: 3 for fresh F3 runs, 5 for other backends)",
+    )
     train.add_argument("--pool-size", type=int, default=None, help="Grid size for non-F3 backends (default: 8)")
     train.add_argument("--adapter-hidden-size", type=int, default=512)
     train.add_argument("--attention-heads", type=int, default=8)

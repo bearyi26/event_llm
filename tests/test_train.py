@@ -223,14 +223,14 @@ def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monke
         def __init__(self, *args, **kwargs):
             pass
 
-        def batch_loss(self, adapter, features, masks, questions, answers):
-            embeddings, mask = adapter(features, masks)
+        def batch_loss(self, adapter, features, masks, questions, answers, event_encoding=None):
+            embeddings, mask = event_encoding if event_encoding is not None else adapter(features, masks)
             assert embeddings.shape == (len(questions), 3, 3)
             assert mask.all()
             return embeddings.square().mean()
 
-        def loss(self, adapter, features, mask, question, answer):
-            return self.batch_loss(adapter, features[None], mask[None], [question], [answer])
+        def loss(self, adapter, features, mask, question, answer, event_encoding=None):
+            return self.batch_loss(adapter, features[None], mask[None], [question], [answer], event_encoding)
 
     monkeypatch.setattr(train, "FeatureCache", FeatureCache)
     monkeypatch.setattr(train, "NemotronLanguageModel", LM)
@@ -434,13 +434,16 @@ def test_training_resolves_spatial_convention(
     if source is not None:
         checkpoint = tmp_path / "source"
         checkpoint.mkdir()
-        (checkpoint / "config.json").write_text(json.dumps({**source, "resampler_architecture": "spatial_downsample"}))
+        (checkpoint / "config.json").write_text(json.dumps({
+            **source, "resampler_architecture": "spatial_downsample", "max_windows": 5,
+        }))
         args.init_checkpoint = str(checkpoint)
     train.run_training(args)
     config = json.loads((tmp_path / "run" / "config.json").read_text())
     assert seen[0]["f3_preserve_aspect_ratio"] is expected
     assert config["f3_preserve_aspect_ratio"] is expected
     assert config["f3_center_sensor"] is args.f3_center_sensor
+    assert config["max_windows"] == (5 if source is not None or backend != "f3" else 3)
     if backend != "f3":
         assert config["adapter_variant"] == "standard"
         assert config["pool_size"] == 8
@@ -459,6 +462,7 @@ def test_warm_start_retains_saved_f3_model_by_default(tmp_path: Path, monkeypatc
         "f3_model": "1280x720x20_patchff_ds1_small",
         "f3_preserve_aspect_ratio": True,
         "resampler_architecture": "spatial_downsample",
+        "max_windows": 5,
     }))
     args = _args(tmp_path, "run")
     args.init_checkpoint = str(checkpoint)
@@ -466,6 +470,7 @@ def test_warm_start_retains_saved_f3_model_by_default(tmp_path: Path, monkeypatc
     config = json.loads((tmp_path / "run" / "config.json").read_text())
     assert config["f3_model"] == "1280x720x20_patchff_ds1_small"
     assert config["f3_preserve_aspect_ratio"] is True
+    assert config["max_windows"] == 5
 
 
 def test_explicit_center_and_resize_are_mutually_exclusive(tmp_path: Path) -> None:
@@ -539,7 +544,9 @@ def test_training_resolves_time_convention(
     if source is not None:
         checkpoint = tmp_path / "source"
         checkpoint.mkdir()
-        (checkpoint / "config.json").write_text(json.dumps({**source, "resampler_architecture": "spatial_downsample"}))
+        (checkpoint / "config.json").write_text(json.dumps({
+            **source, "resampler_architecture": "spatial_downsample", "max_windows": 5,
+        }))
         args.init_checkpoint = str(checkpoint)
     train.run_training(args)
     config = json.loads((tmp_path / "run" / "config.json").read_text())
@@ -618,7 +625,7 @@ def test_event_class_loss_trains_head_and_ignores_unlabeled_examples() -> None:
     class Model:
         device = torch.device("cpu")
 
-        def batch_loss(self, *args):
+        def batch_loss(self, *args, **kwargs):
             return torch.tensor(0.0)
 
     adapter = GroundedEventAdapter(
@@ -653,7 +660,7 @@ def test_resampler_class_loss_trains_shared_features_and_skips_unlabeled() -> No
     class Model:
         device = torch.device("cpu")
 
-        def batch_loss(self, *args):
+        def batch_loss(self, *args, **kwargs):
             return torch.tensor(0.0)
 
     adapter = ResamplerEventAdapter(
@@ -682,6 +689,77 @@ def test_resampler_class_loss_trains_shared_features_and_skips_unlabeled() -> No
         unlabeled, FeatureCache(), Model(), adapter, "autoregressive",
         event_class_loss_weight=0.1, event_class_indices=indices,
     ).item() == 0
+
+
+@pytest.mark.parametrize(
+    ("variant", "classifier_input", "batch_size", "grounding"),
+    [
+        ("resampler", "latent", 1, False),
+        ("resampler", "latent", 2, False),
+        ("resampler", "latent", 2, True),
+        ("resampler", "projected", 2, True),
+        ("grounded", "projected", 2, True),
+    ],
+)
+def test_language_and_classification_share_one_adapter_pass(
+    variant, classifier_input, batch_size, grounding,
+) -> None:
+    from event_llm.models import GroundedEventAdapter, ResamplerEventAdapter
+
+    examples = [
+        Example(str(i), f"n0000000{i + 1}/n0000000{i + 1}_1.npy", f"q{i}", f"a{i}")
+        for i in range(batch_size)
+    ]
+
+    class FeatureCache:
+        def get(self, example):
+            return torch.randn(1, 2, 2, 4), torch.tensor([True])
+
+    class Model:
+        device = torch.device("cpu")
+
+        def loss(self, adapter, features, mask, question, answer, event_encoding=None):
+            assert event_encoding is not None
+            return event_encoding[0].square().mean()
+
+        def batch_loss(self, adapter, features, masks, questions, answers, event_encoding=None):
+            assert event_encoding is not None
+            return event_encoding[0].square().mean()
+
+        def batch_losses(
+            self, adapter, features, masks, questions, answers, pair_event_roll=False,
+            event_encoding=None,
+        ):
+            assert pair_event_roll and event_encoding is not None
+            values = event_encoding[0].square().mean(dim=(1, 2))
+            return torch.cat((values, values.roll(1)))
+
+    common = dict(
+        feature_dim=4, lm_hidden_size=12, max_windows=1, pool_size=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_event_classes=2,
+    )
+    if variant == "resampler":
+        adapter = ResamplerEventAdapter(**common, num_queries=3, classifier_input=classifier_input)
+        encoder = adapter.spatial_encoder
+    else:
+        adapter = GroundedEventAdapter(**common)
+        encoder = adapter.temporal_aggregator
+    calls = []
+    encoder.register_forward_hook(lambda *args: calls.append(1))
+    loss = train._batch_loss(
+        examples, FeatureCache(), Model(), adapter, "autoregressive",
+        grounding_loss_weight=0.2 if grounding else 0,
+        event_class_loss_weight=0.1,
+        event_class_indices={"n00000001": 0, "n00000002": 1},
+    )
+    assert len(calls) == 1
+    loss.backward()
+    assert adapter.event_classifier.weight.grad.abs().sum() > 0
+    projector = adapter.output_projection[-1] if variant == "resampler" else adapter.output_projection
+    assert projector.weight.grad.abs().sum() > 0
+    first_parameter = next(encoder.parameters())
+    assert first_parameter.grad is not None and first_parameter.grad.abs().sum() > 0
 
 
 def test_warmstart_resampler_with_class_head_and_reload(tmp_path: Path) -> None:

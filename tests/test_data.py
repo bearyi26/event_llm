@@ -87,6 +87,19 @@ def test_f3_reverse_time_bins_and_fixed_window_boundaries() -> None:
     )
 
 
+def test_three_windows_accept_60ms_and_reject_longer_streams() -> None:
+    data = {
+        "x": np.zeros(2), "y": np.zeros(2),
+        "t": np.array([0, 59_999]), "p": np.zeros(2),
+    }
+    windows = make_event_windows(data, window_ms=20, max_windows=3)
+    assert len(windows) == 3
+    assert [window.has_events for window in windows] == [True, False, True]
+    data["t"][-1] = 60_000
+    with pytest.raises(ValueError, match="60 ms configured maximum"):
+        make_event_windows(data, window_ms=20, max_windows=3)
+
+
 def test_event_paths_cannot_escape_dataset_root(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="safe relative path"):
         resolve_event_path(tmp_path, "../outside.npy")

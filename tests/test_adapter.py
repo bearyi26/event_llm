@@ -81,24 +81,54 @@ def test_resampler_compresses_tokens_masks_windows_and_trains() -> None:
 
 def test_spatial_downsample_preserves_rectangular_grid_and_masks() -> None:
     adapter = ResamplerEventAdapter(
-        feature_dim=32, lm_hidden_size=12, max_windows=2,
+        feature_dim=32, lm_hidden_size=12, max_windows=3,
         adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
-        num_queries=5, architecture="spatial_downsample", input_size=(640, 480),
+        num_queries=5, num_event_classes=3,
+        architecture="spatial_downsample", input_size=(640, 480),
     ).eval()
-    features = torch.randn(1, 2, 640, 480, 32, requires_grad=True)
-    mask = torch.tensor([[True, False]])
-    seen = []
+    features = torch.randn(1, 3, 640, 480, 32, requires_grad=True)
+    mask = torch.tensor([[True, True, False]])
+    seen, attention_shapes = [], []
     adapter.spatial_encoder.register_forward_hook(lambda _, inputs, output: seen.append(output.shape))
-    out, out_mask = adapter(features, mask)
-    assert seen[0] == (2, 16, 40, 30)
+    adapter.cross_attention.register_forward_pre_hook(
+        lambda _, inputs: attention_shapes.append(inputs[1].shape)
+    )
+    out, out_mask, logits = adapter.forward_with_classification(features, mask)
+    assert seen[0] == (3, 16, 40, 30)
+    assert attention_shapes[0] == (1, 3600, 16)
     assert adapter.spatial_embedding.shape == (1, 1200, 16)
     assert out.shape == (1, 5, 12) and out_mask.all()
-    out.square().mean().backward()
+    assert logits.shape == (1, 3)
+    (out.square().mean() + logits.square().mean()).backward()
     assert adapter.spatial_encoder[0].weight.grad.abs().sum() > 0
+    assert adapter.event_classifier.weight.grad.abs().sum() > 0
     assert features.grad[0, 0].abs().sum() > 0
-    assert torch.count_nonzero(features.grad[0, 1]) == 0
+    assert features.grad[0, 1].abs().sum() > 0
+    assert torch.count_nonzero(features.grad[0, 2]) == 0
     with pytest.raises(ValueError, match="dimensions do not match"):
         adapter(features[:, :, :480], mask)
+
+
+@pytest.mark.parametrize("variant", ["latent", "projected", "grounded"])
+def test_shared_classification_forward_matches_separate_eval_passes(variant) -> None:
+    config = dict(
+        feature_dim=4, lm_hidden_size=12, max_windows=2, pool_size=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_event_classes=3,
+    )
+    if variant == "grounded":
+        adapter = GroundedEventAdapter(**config).eval()
+    else:
+        adapter = ResamplerEventAdapter(**config, num_queries=3, classifier_input=variant).eval()
+    features = torch.randn(2, 2, 2, 2, 4)
+    mask = torch.tensor([[True, False], [False, False]])
+    with torch.no_grad():
+        expected, expected_mask = adapter(features, mask)
+        expected_logits = adapter.classify(features, mask)
+        output, output_mask, logits = adapter.forward_with_classification(features, mask)
+    torch.testing.assert_close(output, expected)
+    assert torch.equal(output_mask, expected_mask)
+    torch.testing.assert_close(logits, expected_logits)
 
 
 def test_resampler_factory_restores_query_count() -> None:
@@ -650,6 +680,53 @@ def test_paired_losses_reuse_adapter_outputs_for_swapped_events() -> None:
     assert loss.shape == (4,)
     assert adapter.calls == 1
     assert torch.equal(seen[0][:2, 0], seen[0][2:, 0].roll(-1, dims=0))
+    encoding = adapter(torch.zeros(2, 1, 2), torch.ones(2, 1, dtype=torch.bool))
+    lm.batch_losses(adapter, torch.zeros(2, 1, 2), encoding[1],
+                    ["q1", "q2"], ["a1", "a2"], pair_event_roll=True,
+                    event_encoding=encoding)
+    assert adapter.calls == 2
+    torch.testing.assert_close(seen[1][:2, 0], encoding[0][:, 0])
+    torch.testing.assert_close(seen[1][2:, 0], encoding[0][:, 0].roll(1, dims=0))
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_language_losses_accept_precomputed_event_encoding(batch_size) -> None:
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device, lm.dtype = torch.device("cpu"), torch.float32
+    embedding = torch.nn.Embedding(8, 2)
+
+    class Encoder:
+        layers = []
+
+        def __call__(self, *, inputs_embeds, **kwargs):
+            return SimpleNamespace(last_hidden_state=inputs_embeds.cumsum(dim=1))
+
+    class Adapter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = torch.nn.Linear(2, 2)
+            self.calls = 0
+
+        def forward(self, features, mask):
+            self.calls += 1
+            return self.projection(features), mask
+
+    lm.model = SimpleNamespace(encoder=Encoder(), diffusion_head=torch.nn.Linear(2, 8),
+                               get_input_embeddings=lambda: embedding)
+    lm._prompt_ids = lambda q: torch.tensor([[1]])
+    lm._answer_ids = lambda a: torch.tensor([[2]])
+    adapter = Adapter()
+    features = torch.randn(batch_size, 1, 2)
+    masks = torch.ones(batch_size, 1, dtype=torch.bool)
+    questions, answers = ["q"] * batch_size, ["a"] * batch_size
+    expected = lm.batch_losses(adapter, features, masks, questions, answers)
+    encoding = adapter(features, masks)
+    before = adapter.calls
+    actual = lm.batch_losses(adapter, features, masks, questions, answers, event_encoding=encoding)
+    torch.testing.assert_close(actual, expected)
+    assert adapter.calls == before
+    actual.mean().backward()
+    assert adapter.projection.weight.grad is not None
 
 
 def test_voxel_encoder_receives_gradients_and_evaluation_can_precompute() -> None:

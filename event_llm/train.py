@@ -92,13 +92,28 @@ def _batch_loss(
     masks = torch.stack([item[1] for item in items])
     questions = [example.question for example in examples]
     answers = [example.answer for example in examples]
+    event_encoding = None
+    class_loss = None
+    if event_class_loss_weight:
+        if not isinstance(adapter, (GroundedEventAdapter, ResamplerEventAdapter)) or not event_class_indices:
+            raise ValueError("Event class loss requires a classification-capable adapter and class indices")
+        labels = [event_class_indices.get(event_class_id(example.event_data), -1) for example in examples]
+        targets = torch.tensor(labels, device=language_model.device, dtype=torch.long)
+        labeled = targets >= 0
+        if labeled.any():
+            embeddings, event_mask, logits = adapter.forward_with_classification(
+                features.to(language_model.device, dtype=torch.float32), masks.to(language_model.device)
+            )
+            event_encoding = (embeddings, event_mask)
+            class_loss = F.cross_entropy(logits[labeled], targets[labeled], reduction="sum")
+    encoding_args = {"event_encoding": event_encoding} if event_encoding is not None else {}
     if len(examples) == 1:
         loss_fn = language_model.diffusion_loss if mode == "diffusion" else language_model.loss
-        loss = loss_fn(adapter, *items[0], questions[0], answers[0])
+        loss = loss_fn(adapter, *items[0], questions[0], answers[0], **encoding_args)
     elif mode != "autoregressive":
         raise ValueError("Micro-batches larger than one require autoregressive mode")
     elif not grounding_loss_weight:
-        loss = language_model.batch_loss(adapter, features, masks, questions, answers)
+        loss = language_model.batch_loss(adapter, features, masks, questions, answers, **encoding_args)
     else:
         def valid_pair(first: Example, second: Example) -> bool:
             if first.event_data.removeprefix("event_npy/") == second.event_data.removeprefix("event_npy/"):
@@ -125,7 +140,7 @@ def _batch_loss(
             dtype=torch.bool,
         )
         if not valid.any():
-            loss = language_model.batch_loss(adapter, features, masks, questions, answers)
+            loss = language_model.batch_loss(adapter, features, masks, questions, answers, **encoding_args)
         else:
             losses = language_model.batch_losses(
                 adapter,
@@ -134,22 +149,13 @@ def _batch_loss(
                 questions,
                 answers,
                 pair_event_roll=True,
+                **encoding_args,
             )
             matched, mismatched = losses.chunk(2)
             ranking = F.relu(grounding_margin + matched[valid] - mismatched[valid]).mean()
             loss = matched.mean() + grounding_loss_weight * ranking
-    if event_class_loss_weight:
-        if not isinstance(adapter, (GroundedEventAdapter, ResamplerEventAdapter)) or not event_class_indices:
-            raise ValueError("Event class loss requires a classification-capable adapter and class indices")
-        labels = [event_class_indices.get(event_class_id(example.event_data), -1) for example in examples]
-        targets = torch.tensor(labels, device=language_model.device, dtype=torch.long)
-        labeled = targets >= 0
-        if labeled.any():
-            logits = adapter.classify(
-                features.to(language_model.device), masks.to(language_model.device)
-            )
-            class_loss = F.cross_entropy(logits[labeled], targets[labeled], reduction="sum")
-            loss = loss + event_class_loss_weight * class_loss / len(examples)
+    if class_loss is not None:
+        loss = loss + event_class_loss_weight * class_loss / len(examples)
     return loss
 
 
@@ -422,6 +428,13 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         source_config = json.loads(
             (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
         )
+    if args.max_windows is None:
+        args.max_windows = (
+            source_config["max_windows"] if args.init_checkpoint
+            else 3 if args.backend == "f3" else 5
+        )
+    if args.max_windows <= 0:
+        raise ValueError("max-windows must be positive")
     encoder_config = {}
     if args.f3_checkpoint:
         encoder_config = json.loads((Path(args.f3_checkpoint) / "config.json").read_text())
@@ -492,6 +505,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             f3_sensor_size=encoder_config.get("f3_sensor_size"),
         )
     extractor = build_extractor(extractor_config, device)
+    if isinstance(extractor, F3FeatureExtractor):
+        extractor.keep_features_on_device = True
     if args.f3_checkpoint:
         load_finetuned_f3(extractor, encoder_config, Path(args.f3_checkpoint))
     if args.init_checkpoint:

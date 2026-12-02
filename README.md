@@ -158,6 +158,9 @@ and validation examples stay fixed across training limits. Wait for the dataset
 download to finish before making final comparisons.
 Full-resolution F3 features are recomputed rather than cached to avoid the
 substantial disk space needed for 640-by-480 feature fields.
+During training, frozen F3 features stay on the GPU for the adapter instead of
+being copied to the CPU and back; this reduces transfers but can increase GPU
+memory use.
 Use smaller `--train-limit` and `--validation-limit` values for a smoke run
 while the full dataset is downloading.
 
@@ -332,8 +335,11 @@ three trainable convolutions: kernel 4/stride 4 to **160×120×128**, then
 kernel 3/stride 2 to **80×60×256**, then kernel 3/stride 2 to
 **40×30×512** (with the default hidden size). There is no fixed F3 pooling.
 The 1,200 spatial tokens per window receive learned spatial and window
-embeddings. Up to 6,000 tokens across five windows are cross-attended by
-128 learned queries; empty windows are masked. Two Transformer layers and an
+embeddings. Fresh F3 training defaults to three 20 ms windows (up to 60 ms),
+giving at most 3,600 tokens cross-attended by 128 learned queries; empty
+windows are masked. Longer clips raise an error instead of being truncated;
+use `--max-windows` to choose another limit. Warm-started adapters default to
+their checkpoint's window count. Two Transformer layers and an
 MLP produce 128 tokens for Nemotron. `--resampler-queries` changes the query
 count. Do not pass `--pool-size` or `--resampler-architecture conv_mlp` for
 F3 training; this architecture is named `spatial_downsample`.
@@ -376,8 +382,9 @@ mode default to `0`. Training derives weak synset labels from matching
 classifier and shared resampler using cross-entropy alongside language loss.
 For fresh resamplers, the classifier mean-pools the compressed Transformer
 tokens before the language projector. Thus its gradients train the spatial
-encoder and resampler but not the language projector. Classification uses
-no additional language-model forward pass, although the resampler is run again.
+encoder and resampler but not the language projector. Classification and
+language loss share one resampler pass and its dropout realization; there is
+no additional language-model forward pass.
 Labels are assumed to describe the recording and should be verified before use;
 class supervision does not establish that generated answers are grounded.
 The checkpoint stores the training class vocabulary. A resampler checkpoint

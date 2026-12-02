@@ -164,6 +164,47 @@ def test_unpooled_f3_window_batches_match_sequential_features_and_gradients(tmp_
             assert right.grad is None
 
 
+@pytest.mark.parametrize("batched", [False, True])
+def test_frozen_f3_can_keep_features_on_device_for_adapter_training(tmp_path, monkeypatch, batched):
+    class VgaTinyF3(TinyF3):
+        w, h = 640, 480
+
+        def forward(self, points, counts):
+            return f3_batched_spatial_features(self, points, counts).permute(0, 2, 3, 1)
+
+    path = tmp_path / "events.npy"
+    np.save(path, {
+        "x": np.array([0, 639]), "y": np.array([0, 479]),
+        "t": np.array([0, 21_000]), "p": np.array([0, 1]),
+    })
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.model, extractor.device = VgaTinyF3().eval(), torch.device("cpu")
+    extractor.model.requires_grad_(False)
+    extractor.window_ms, extractor.max_windows, extractor.pool_size = 20, 2, 24
+    extractor.sensor_size = (640, 480)
+    extractor.preserve_aspect_ratio, extractor.center_sensor = False, False
+    extractor.reverse_time, extractor.crop_sensor, extractor.pool_mode = True, True, "none"
+    extractor.polarity_features, extractor.trainable, extractor.raw_features = False, False, True
+    expected, expected_mask = extractor.extract(path)
+    extractor.keep_features_on_device = True
+    with monkeypatch.context() as context:
+        def reject_cpu(self):
+            raise AssertionError("features should not be copied to CPU")
+
+        context.setattr(torch.Tensor, "cpu", reject_cpu)
+        if batched:
+            features, mask = extractor.extract_batch([path], 2)[0]
+        else:
+            features, mask = extractor.extract(path)
+    torch.testing.assert_close(features, expected)
+    assert torch.equal(mask, expected_mask)
+    assert not torch.is_inference(features)
+    adapter = torch.nn.Linear(2, 1)
+    adapter(features.float()).sum().backward()
+    assert adapter.weight.grad is not None
+    assert all(parameter.grad is None for parameter in extractor.model.parameters())
+
+
 def test_prediction_pair_has_disjoint_time_intervals_and_centered_coordinates():
     pair = make_prediction_pair(_events(), 6, 4, sensor_size=(2, 2))
     np.testing.assert_array_equal(pair.context[:, 2], np.array([1, 0.95, 0], np.float32))

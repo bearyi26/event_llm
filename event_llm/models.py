@@ -242,6 +242,7 @@ class F3FeatureExtractor:
         feature_dim: int | None = None
 
         trainable = getattr(self, "trainable", False)
+        keep_device = trainable or getattr(self, "keep_features_on_device", False)
         with nullcontext() if trainable else torch.inference_mode():
             for index, points_array, region in windows:
                 points = torch.from_numpy(points_array).to(self.device)
@@ -259,7 +260,7 @@ class F3FeatureExtractor:
                     field, bounds = self._window_features(points, event_counts, region)
                 field = self._add_polarity(field, points_array, bounds)
                 feature_dim = field.shape[-1]
-                feature_rows[index] = field.to(torch.float16) if trainable else field.cpu().to(torch.float16)
+                feature_rows[index] = field.to(torch.float16) if keep_device else field.cpu().to(torch.float16)
 
         if feature_dim is None:
             raise RuntimeError(f"No non-empty event windows found in {event_file}")
@@ -304,6 +305,7 @@ class F3FeatureExtractor:
             [None] * self.max_windows for _ in event_files
         ]
         trainable = getattr(self, "trainable", False)
+        keep_device = trainable or getattr(self, "keep_features_on_device", False)
         with nullcontext() if trainable else torch.inference_mode():
             for start in range(0, len(windows), window_batch_size):
                 group = windows[start:start + window_batch_size]
@@ -316,7 +318,7 @@ class F3FeatureExtractor:
                     fields, bounds = self._window_features_batch(points, counts, regions)
                 for i, (example, index, points_array, _) in enumerate(group):
                     result = self._add_polarity(fields[i], points_array, bounds[i])
-                    rows[example][index] = result.to(torch.float16) if trainable else result.cpu().to(torch.float16)
+                    rows[example][index] = result.to(torch.float16) if keep_device else result.cpu().to(torch.float16)
         results = []
         for sample in rows:
             valid = next(row for row in sample if row is not None)
@@ -636,6 +638,17 @@ class ResamplerEventAdapter(nn.Module):
         output = self.output_projection(latent).masked_fill(~output_mask.unsqueeze(-1), 0)
         return output, output_mask
 
+    def forward_with_classification(
+        self, features: torch.Tensor, window_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.event_classifier is None:
+            raise ValueError("This adapter has no event classifier")
+        latent, output_mask = self._encode(features, window_mask)
+        output = self.output_projection(latent).masked_fill(~output_mask.unsqueeze(-1), 0)
+        classifier_features = latent if self.classifier_input == "latent" else output
+        logits = _classify_event_embeddings(self.event_classifier, classifier_features, output_mask)
+        return output, output_mask, logits
+
     def classify(self, features: torch.Tensor, window_mask: torch.Tensor) -> torch.Tensor:
         if self.event_classifier is None:
             raise ValueError("This adapter has no event classifier")
@@ -677,6 +690,14 @@ class GroundedEventAdapter(EventAdapter):
             raise ValueError("This adapter has no event classifier")
         embeddings, mask = self(features, window_mask)
         return _classify_event_embeddings(self.event_classifier, embeddings, mask)
+
+    def forward_with_classification(
+        self, features: torch.Tensor, window_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.event_classifier is None:
+            raise ValueError("This adapter has no event classifier")
+        embeddings, mask = self(features, window_mask)
+        return embeddings, mask, _classify_event_embeddings(self.event_classifier, embeddings, mask)
 
 
 class NemotronLanguageModel:
@@ -783,11 +804,15 @@ class NemotronLanguageModel:
         window_mask: torch.Tensor,
         question: str,
         answer: str | None = None,
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         self._use_causal_attention()
-        features = features.unsqueeze(0).to(self.device, dtype=torch.float32)
-        window_mask = window_mask.unsqueeze(0).to(self.device)
-        event_embeddings, event_mask = adapter(features, window_mask)
+        if event_encoding is None:
+            features = features.unsqueeze(0).to(self.device, dtype=torch.float32)
+            window_mask = window_mask.unsqueeze(0).to(self.device)
+            event_embeddings, event_mask = adapter(features, window_mask)
+        else:
+            event_embeddings, event_mask = event_encoding
         event_embeddings = event_embeddings.to(self.dtype)
 
         prompt_ids = self._prompt_ids(question)
@@ -821,6 +846,7 @@ class NemotronLanguageModel:
         window_mask: torch.Tensor,
         question: str,
         answer: str,
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         embeddings, attention_mask, labels = self._embeddings(
             adapter,
@@ -828,6 +854,7 @@ class NemotronLanguageModel:
             window_mask,
             question,
             answer,
+            **({"event_encoding": event_encoding} if event_encoding is not None else {}),
         )
         if labels is None:
             raise RuntimeError("Reference-answer labels were not constructed")
@@ -855,8 +882,11 @@ class NemotronLanguageModel:
         window_mask: torch.Tensor,
         questions: list[str],
         answers: list[str],
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        return self.batch_losses(adapter, features, window_mask, questions, answers).mean()
+        return self.batch_losses(
+            adapter, features, window_mask, questions, answers, event_encoding=event_encoding,
+        ).mean()
 
     def batch_losses(
         self,
@@ -866,6 +896,7 @@ class NemotronLanguageModel:
         questions: list[str],
         answers: list[str],
         pair_event_roll: bool = False,
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if not questions or len(questions) != len(answers) or features.shape[0] != len(questions):
             raise ValueError("Batch features, questions, and answers must have the same nonzero length")
@@ -874,12 +905,18 @@ class NemotronLanguageModel:
         if len(questions) == 1 and pair_event_roll:
             raise ValueError("Paired event losses require at least two examples")
         if len(questions) == 1:
-            return self.loss(adapter, features[0], window_mask[0], questions[0], answers[0]).unsqueeze(0)
+            return self.loss(
+                adapter, features[0], window_mask[0], questions[0], answers[0],
+                event_encoding=event_encoding,
+            ).unsqueeze(0)
 
         self._use_causal_attention()
-        event_embeddings, event_mask = adapter(
-            features.to(self.device, dtype=torch.float32), window_mask.to(self.device)
-        )
+        if event_encoding is None:
+            event_embeddings, event_mask = adapter(
+                features.to(self.device, dtype=torch.float32), window_mask.to(self.device)
+            )
+        else:
+            event_embeddings, event_mask = event_encoding
         if pair_event_roll:
             event_embeddings = torch.cat((event_embeddings, event_embeddings.roll(1, dims=0)))
             event_mask = torch.cat((event_mask, event_mask.roll(1, dims=0)))
