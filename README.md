@@ -210,6 +210,10 @@ Nemotron, then starts instruction training from the best semantic checkpoint.
 Each stage has its own best checkpoint and optimizer; stage two loads stage-one
 F3 and resampler weights but starts a fresh optimizer.
 
+Run both stages sequentially with `bash scripts/train_two_stage.sh`. The script
+stops on failure and refuses to overwrite either existing output directory.
+The equivalent individual commands are shown below.
+
 Download the official ImageNet class order and names once:
 
 ```bash
@@ -228,33 +232,35 @@ the first three epochs, then trains F3 and the resampler. Validation top-1
 accuracy selects the checkpoint:
 
 ```bash
-torchrun --standalone --nproc-per-node=2 -m event_llm.cli semantic-adapt \
+.venv/bin/torchrun --standalone --nproc-per-node=2 -m event_llm.cli semantic-adapt \
   --distributed --data-root /workspace/datasets \
   --annotations /workspace/datasets/EventGPT_Instruction_Subset.json \
-  --test-jsonl data/test.jsonl \
+  --test-jsonl test.jsonl \
   --imagenet-synsets /workspace/datasets/imagenet_synsets.txt \
   --imagenet-synset-names /workspace/datasets/imagenet_synset_to_lemma.txt \
   --train-limit 50000 --validation-limit 1000 \
   --epochs 15 --freeze-f3-epochs 3 \
   --learning-rate 1e-4 --f3-learning-rate 1e-5 \
   --micro-batch-size 4 --gradient-accumulation-steps 32 \
+  --save-every-epoch --visualize-every-epoch --visualization-examples 3 \
   --output-dir runs/f3_semantic_stage1
 ```
 
 Stage two loads both stage-one F3 and adapter weights. It freezes F3 for its
 first three epochs, then jointly tunes F3 and the adapter. The shared CLS
 classifier remains active as an auxiliary loss, and the language branch uses
-the 128 non-CLS tokens:
+all 129 tokens, including CLS:
 
 ```bash
-torchrun --standalone --nproc-per-node=2 -m event_llm.cli train \
+.venv/bin/torchrun --standalone --nproc-per-node=2 -m event_llm.cli train \
   --distributed --data-root /workspace/datasets \
   --annotations /workspace/datasets/EventGPT_Instruction_Subset.json \
-  --test-jsonl data/test.jsonl --train-limit 50000 --validation-limit 1000 \
+  --test-jsonl test.jsonl --train-limit 50000 --validation-limit 1000 \
   --epochs 15 --init-checkpoint runs/f3_semantic_stage1 \
   --finetune-f3 --freeze-f3-epochs 3 --f3-learning-rate 1e-6 \
   --micro-batch-size 2 --gradient-accumulation-steps 32 \
   --grounding-loss-weight 0.2 --event-class-loss-weight 0.5 \
+  --save-every-epoch --visualize-every-epoch --visualization-examples 3 \
   --output-dir runs/f3_instruction_stage2
 ```
 
@@ -263,6 +269,25 @@ both commands so the stage-one validation data and stage-two split remain
 aligned. The stage-one checkpoint records the official class order and can be
 evaluated for top-1/top-5 validation accuracy from `train_metrics.jsonl`.
 Full-resolution features are not cached while F3 is fine-tuned.
+F3 output features are stored in FP16 in all phases and converted to FP32 by
+the adapter; this does not change F3's internal computation precision. The
+FP16 conversion can round features and small gradients.
+
+With these options, the best checkpoint remains in each stage's output directory
+and each epoch's model weights and configuration are saved under
+`checkpoints/epoch_001/`, `epoch_002/`, and so on. These are weight-only
+checkpoints: optimizer state is not saved and exact training resumption is not
+supported. Use new output directories; existing epoch directories are not
+overwritten. Saving every epoch increases disk usage.
+
+After each epoch, `visualizations/training.png` is updated; Stage 1 also
+updates `accuracy.png`. `examples_epoch_001.html` and the matching JSON show
+held-out examples with observed event-polarity images and classification
+predictions versus labels in Stage 1, or generated answers versus references
+in Stage 2. Stage 2 generation defaults to at most 64 new tokens; use
+`--visualization-max-new-tokens` to change it. Generation and image rendering
+add time. The images are observed events, not predicted future events; neither
+stage trains the F3 future-event prediction head.
 
 ### Adapt F3 before freezing it
 
@@ -406,10 +431,13 @@ the revised architecture: one dedicated CLS query plus 128 language queries;
 empty windows are masked. Longer clips raise an error instead of being truncated;
 use `--max-windows` to choose another limit. Warm-started adapters default to
 their checkpoint's window count. A shared two-layer Transformer encoder lets
-all 129 queries interact. The CLS output is LayerNorm+Linear classified; only
-the 128 language outputs pass through the language projection to Nemotron.
+all 129 queries interact. The CLS output is LayerNorm+Linear classified; all
+129 outputs pass through the language projection to Nemotron.
 Fresh F3 training enables the CLS query by default; `--no-resampler-cls-token`
-opts out. `--resampler-queries` changes the number of language queries. Do not
+opts out. `--resampler-queries` changes the number of non-CLS queries. Existing
+checkpoints preserve their saved CLS-to-language behavior; for an older CLS
+checkpoint, `--resampler-cls-to-lm` opts into sending CLS to the language model
+when warm-starting. `--no-resampler-cls-to-lm` opts out. Do not
 pass `--pool-size` or `--resampler-architecture conv_mlp` for F3 training; this
 architecture is named `spatial_downsample`.
 

@@ -253,11 +253,6 @@ class F3FeatureExtractor:
     def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
         return self.extract_prepared(self._prepare_windows(event_file))
 
-    def _feature_storage_dtype(self) -> torch.dtype:
-        if getattr(self, "trainable", False) and torch.is_grad_enabled():
-            return torch.float32
-        return torch.float16
-
     def extract_prepared(self, windows: PreparedWindows) -> tuple[torch.Tensor, torch.Tensor]:
         feature_rows: list[torch.Tensor | None] = [None] * self.max_windows
         feature_dim: int | None = None
@@ -281,8 +276,7 @@ class F3FeatureExtractor:
                     field, bounds = self._window_features(points, event_counts, region)
                 field = self._add_polarity(field, points_array, bounds)
                 feature_dim = field.shape[-1]
-                dtype = self._feature_storage_dtype()
-                feature_rows[index] = field.to(dtype) if keep_device else field.cpu().to(dtype)
+                feature_rows[index] = field.to(torch.float16) if keep_device else field.cpu().to(torch.float16)
 
         if feature_dim is None:
             raise RuntimeError("No non-empty prepared event windows")
@@ -369,8 +363,9 @@ class F3FeatureExtractor:
                     fields, bounds = self._window_features_batch(points, counts, regions)
                 for i, (example, index, points_array, _) in enumerate(group):
                     result = self._add_polarity(fields[i], points_array, bounds[i])
-                    dtype = self._feature_storage_dtype()
-                    rows[example][index] = result.to(dtype) if keep_device else result.cpu().to(dtype)
+                    rows[example][index] = (
+                        result.to(torch.float16) if keep_device else result.cpu().to(torch.float16)
+                    )
         results = []
         for sample in rows:
             valid = next(row for row in sample if row is not None)
@@ -619,6 +614,7 @@ class ResamplerEventAdapter(nn.Module):
         architecture: str = "conv_mlp",
         classifier_input: str = "latent",
         cls_token: bool = False,
+        cls_to_lm: bool = False,
         input_size: tuple[int, int] | None = None,
         gradient_checkpointing: bool = False,
     ) -> None:
@@ -633,12 +629,15 @@ class ResamplerEventAdapter(nn.Module):
             raise ValueError(f"Unknown resampler architecture: {architecture!r}")
         if classifier_input not in ("latent", "projected"):
             raise ValueError(f"Unknown resampler classifier input: {classifier_input!r}")
+        if cls_to_lm and not cls_token:
+            raise ValueError("cls_to_lm requires cls_token")
         self.max_windows = max_windows
         self.pool_size = pool_size
         self.num_queries = num_queries
         self.architecture = architecture
         self.classifier_input = classifier_input
         self.cls_token = cls_token
+        self.cls_to_lm = cls_to_lm
         self.gradient_checkpointing = gradient_checkpointing
         if architecture == "spatial_downsample":
             if input_size != (640, 480):
@@ -751,7 +750,9 @@ class ResamplerEventAdapter(nn.Module):
         self, features: torch.Tensor, window_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         latent, output_mask = self._encode(features, window_mask)
-        language_latent = latent[:, 1:] if self.cls_token else latent
+        language_latent = latent[:, 1:] if self.cls_token and not self.cls_to_lm else latent
+        if self.cls_to_lm:
+            output_mask = torch.cat((output_mask[:, :1], output_mask), dim=1)
         output = self.output_projection(language_latent).masked_fill(~output_mask.unsqueeze(-1), 0)
         return output, output_mask
 
@@ -761,7 +762,9 @@ class ResamplerEventAdapter(nn.Module):
         if self.event_classifier is None:
             raise ValueError("This adapter has no event classifier")
         latent, output_mask = self._encode(features, window_mask)
-        language_latent = latent[:, 1:] if self.cls_token else latent
+        language_latent = latent[:, 1:] if self.cls_token and not self.cls_to_lm else latent
+        if self.cls_to_lm:
+            output_mask = torch.cat((output_mask[:, :1], output_mask), dim=1)
         output = self.output_projection(language_latent).masked_fill(~output_mask.unsqueeze(-1), 0)
         if self.cls_token:
             logits = self.event_classifier(self.classifier_norm(latent[:, 0]))

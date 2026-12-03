@@ -158,6 +158,40 @@ def test_cls_token_is_shared_with_all_language_queries_and_classifier():
     torch.testing.assert_close(adapter.classify(features, mask), logits.detach())
 
 
+def test_cls_token_can_be_sent_to_lm_without_projecting_during_classification():
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, lm_hidden_size=12, max_windows=2, pool_size=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_queries=128, num_event_classes=5, cls_token=True, cls_to_lm=True,
+    ).eval()
+    features = torch.randn(2, 2, 2, 2, 4)
+    mask = torch.tensor([[True, False], [False, False]])
+    projected = []
+    adapter.output_projection.register_forward_hook(lambda *args: projected.append(True))
+    logits = adapter.classify(features, mask)
+    assert not projected
+    logits.sum().backward()
+    assert adapter.cls_query.grad.abs().sum() > 0
+    assert adapter.queries.grad.abs().sum() > 0
+    assert all(p.grad is None for p in adapter.output_projection.parameters())
+    adapter.zero_grad(set_to_none=True)
+    language_output, _ = adapter(features, mask)
+    language_output[:, 0].square().sum().backward()
+    assert adapter.cls_query.grad.abs().sum() > 0
+    with torch.no_grad():
+        latent, _ = adapter._encode(features, mask)
+        output, output_mask, joint_logits = adapter.forward_with_classification(features, mask)
+        separate_output, separate_mask = adapter(features, mask)
+    assert output.shape == (2, 129, 12)
+    assert output_mask.tolist() == [[True] * 129, [False] * 129]
+    torch.testing.assert_close(output, separate_output)
+    torch.testing.assert_close(output[0, 0], adapter.output_projection(latent)[0, 0])
+    assert torch.equal(output_mask, separate_mask)
+    torch.testing.assert_close(logits, joint_logits)
+    with pytest.raises(ValueError, match="requires cls_token"):
+        ResamplerEventAdapter(4, 12, cls_to_lm=True)
+
+
 def test_resampler_factory_restores_query_count() -> None:
     config = dict(
         backend="f3", adapter_variant="resampler", feature_dim=4, lm_hidden_size=12,

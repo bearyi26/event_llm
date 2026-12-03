@@ -189,7 +189,8 @@ def test_f3_prefetch_propagates_loader_errors_and_cleans_up(tmp_path):
     assert cache._pending is None
 
 
-def test_trainable_f3_keeps_gradient_features_in_float32(tmp_path):
+@pytest.mark.parametrize("batched", [False, True])
+def test_f3_feature_storage_is_float16_and_preserves_gradients(batched):
     extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
     extractor.trainable = True
     extractor.device = torch.device("cpu")
@@ -199,14 +200,24 @@ def test_trainable_f3_keeps_gradient_features_in_float32(tmp_path):
     extractor._window_features = lambda points, counts, region: (
         extractor.scale.expand(2, 2, 1), region,
     )
+    extractor._window_features_batch = lambda points, counts, regions: (
+        extractor.scale.expand(len(regions), 2, 2, 1), regions,
+    )
     prepared = [(0, np.zeros((1, 4), dtype=np.float32), None)]
-    features, mask = extractor.extract_prepared(prepared)
-    assert features.dtype == torch.float32 and mask.tolist() == [True]
-    (features.sum() * 1e-8).backward()
-    assert extractor.scale.grad.item() == pytest.approx(4e-8, rel=0.01)
+    extract = lambda: (
+        extractor.extract_prepared_batch([prepared], 2)[0]
+        if batched else extractor.extract_prepared(prepared)
+    )
+    features, mask = extract()
+    assert features.dtype == torch.float16 and mask.tolist() == [True]
+    features.float().sum().backward()
+    assert extractor.scale.grad.item() == pytest.approx(4.0)
     with torch.no_grad():
-        validation_features, _ = extractor.extract_prepared(prepared)
+        validation_features, _ = extract()
     assert validation_features.dtype == torch.float16
+    extractor.trainable = False
+    frozen_features, _ = extract()
+    assert frozen_features.dtype == torch.float16
 
 
 def test_compiled_window_batch_can_import_hub_encoder(tmp_path, monkeypatch):

@@ -207,6 +207,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--resampler-cls-token", action=argparse.BooleanOptionalAction, default=None,
         help="Add a dedicated shared CLS query for classification (default on fresh F3 runs)",
     )
+    train.add_argument(
+        "--resampler-cls-to-lm", action=argparse.BooleanOptionalAction, default=None,
+        help="Send CLS to the language model (fresh CLS runs: enabled; warm starts: saved setting)",
+    )
     train.add_argument("--init-checkpoint", default=None, help="Initialize adapter weights from a checkpoint")
     train.add_argument(
         "--resize-spatial-embeddings", action="store_true",
@@ -223,6 +227,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument("--cache-dir", default="cache/f3")
     train.add_argument("--no-feature-cache", action="store_true")
+    train.add_argument("--save-every-epoch", action="store_true")
+    train.add_argument("--visualize-every-epoch", action="store_true")
+    train.add_argument("--visualization-examples", type=int, default=3)
+    train.add_argument("--visualization-max-new-tokens", type=int, default=64)
     train.add_argument("--output-dir", default=None)
     train.set_defaults(handler=None)
 
@@ -257,6 +265,8 @@ def _build_parser() -> argparse.ArgumentParser:
     semantic.add_argument("--f3-compile", action=argparse.BooleanOptionalAction, default=True)
     semantic.add_argument("--f3-window-batch-size", type=int, default=1)
     semantic.add_argument("--data-workers", type=int, default=2)
+    semantic.add_argument("--cache-dir", default="cache/f3",
+                          help="Feature cache path (caching is disabled during semantic adaptation)")
     semantic.add_argument("--max-windows", type=int, default=3)
     semantic.add_argument("--window-ms", type=int, default=20)
     semantic.add_argument("--resampler-queries", type=int, default=128)
@@ -265,6 +275,9 @@ def _build_parser() -> argparse.ArgumentParser:
     semantic.add_argument("--transformer-layers", type=int, default=2)
     semantic.add_argument("--lm-hidden-size", type=int, default=3072,
                           help="Nemotron hidden dimension; no language model is loaded")
+    semantic.add_argument("--save-every-epoch", action="store_true")
+    semantic.add_argument("--visualize-every-epoch", action="store_true")
+    semantic.add_argument("--visualization-examples", type=int, default=3)
     semantic.add_argument("--output-dir", required=True)
     semantic.set_defaults(handler=None)
 

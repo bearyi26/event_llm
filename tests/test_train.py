@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import numpy as np
 import torch
 
 from event_llm import train
@@ -237,7 +238,7 @@ def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monke
 
         def batch_loss(self, adapter, features, masks, questions, answers, event_encoding=None):
             embeddings, mask = event_encoding if event_encoding is not None else adapter(features, masks)
-            assert embeddings.shape == (len(questions), 3, 3)
+            assert embeddings.shape == (len(questions), 4, 3)
             assert mask.all()
             return embeddings.square().mean()
 
@@ -259,6 +260,7 @@ def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monke
     assert config["f3_raw_features"] is True
     assert config["f3_input_size"] == [640, 480]
     assert config["resampler_classifier_input"] == "latent"
+    assert config["resampler_cls_to_lm"] is True
     assert config["event_class_loss_weight"] == pytest.approx(0.1)
     assert len(config["event_class_names"]) == 5
     assert config["f3_crop_sensor"] is True
@@ -271,7 +273,6 @@ def test_semantic_adaptation_deduplicates_and_selects_by_validation_accuracy(
     tmp_path: Path, monkeypatch,
 ) -> None:
     from contextlib import contextmanager
-    from types import SimpleNamespace
 
     synsets = [f"n{index:08d}" for index in range(1000)]
     synset_path, names_path = tmp_path / "synsets.txt", tmp_path / "names.txt"
@@ -287,6 +288,13 @@ def test_semantic_adaptation_deduplicates_and_selects_by_validation_accuracy(
         Example("val-0", f"{synsets[0]}/{synsets[0]}_v.npy", "q", "a"),
         Example("val-1", f"{synsets[1]}/{synsets[1]}_v.npy", "q", "b"),
     ]
+    for example in validation_rows:
+        path = tmp_path / "validation" / "event_npy" / example.event_data
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(path, {
+            "x": np.array([0, 1]), "y": np.array([0, 1]),
+            "t": np.array([0, 1000]), "p": np.array([0, 1]),
+        })
     monkeypatch.setattr(train, "load_eventgpt_examples", lambda _: train_rows + validation_rows)
     monkeypatch.setattr(train, "read_reviewed_examples", lambda *args, **kwargs: [])
     monkeypatch.setattr(
@@ -304,15 +312,22 @@ def test_semantic_adaptation_deduplicates_and_selects_by_validation_accuracy(
     extractor = Extractor()
     monkeypatch.setattr(train, "build_extractor", lambda *args: extractor)
 
+    caches = []
+
     class Cache:
-        def __init__(self, *args, **kwargs):
-            pass
+        def __init__(self, extractor, root, *args, **kwargs):
+            self.root = root
+            self.prefetch_calls = 0
+            caches.append(self)
 
         @contextmanager
         def prefetch(self, examples, workers):
+            self.prefetch_calls += 1
             yield
 
         def get(self, example):
+            expected = tmp_path / "validation" if example.id.startswith("val-") else tmp_path
+            assert self.root == expected
             target = int(event_class_id(example.event_data)[1:])
             return torch.tensor([float(target)]), torch.tensor([True])
 
@@ -325,11 +340,13 @@ def test_semantic_adaptation_deduplicates_and_selects_by_validation_accuracy(
         def __init__(self):
             super().__init__()
             self.head = torch.nn.Linear(1, 1000)
+            self.output_projection = torch.nn.Linear(1, 1)
 
-        def forward_with_classification(self, features, masks):
-            return features[:, None], masks, self.head(features)
+        def classify(self, features, masks):
+            return self.head(features)
 
     adapter = Classifier()
+    initial_projection = adapter.output_projection.weight.detach().clone()
     monkeypatch.setattr(train, "build_adapter", lambda _: adapter)
     monkeypatch.setattr(
         train, "NemotronLanguageModel",
@@ -338,19 +355,20 @@ def test_semantic_adaptation_deduplicates_and_selects_by_validation_accuracy(
     (tmp_path / "annotations.json").write_text("[]")
     test_path = tmp_path / "test.jsonl"
     test_path.write_text("{}\n")
-    args = SimpleNamespace(
-        epochs=2, train_limit=4, validation_limit=2, freeze_f3_epochs=1,
-        micro_batch_size=2, gradient_accumulation_steps=2, log_every=1, max_windows=3,
-        f3_window_batch_size=1, data_workers=1, distributed=False,
-        learning_rate=1e-3, f3_learning_rate=1e-3, max_grad_norm=1.0,
-        resampler_queries=128, attention_heads=8, adapter_hidden_size=512,
-        annotations=str(tmp_path / "annotations.json"), data_root=str(tmp_path),
-        test_jsonl=str(test_path), test_count=1, validation_fraction=0.05, seed=7,
-        validation_data_root=None, imagenet_synsets=str(synset_path),
-        imagenet_synset_names=str(names_path), f3_compile=False, window_ms=20,
-        lm_hidden_size=3072, transformer_layers=2, cache_dir=str(tmp_path / "cache"),
-        output_dir=str(tmp_path / "semantic-output"),
-    )
+    args = _build_parser().parse_args([
+        "semantic-adapt", "--epochs", "2", "--train-limit", "4", "--validation-limit", "2",
+        "--freeze-f3-epochs", "1", "--micro-batch-size", "2",
+        "--gradient-accumulation-steps", "2", "--log-every", "1",
+        "--f3-window-batch-size", "2", "--data-workers", "1",
+        "--learning-rate", "1e-3", "--f3-learning-rate", "1e-3",
+        "--annotations", str(tmp_path / "annotations.json"), "--data-root", str(tmp_path),
+        "--test-jsonl", str(test_path), "--test-count", "1", "--seed", "7",
+        "--validation-data-root", str(tmp_path / "validation"),
+        "--imagenet-synsets", str(synset_path), "--imagenet-synset-names", str(names_path),
+        "--no-f3-compile", "--output-dir", str(tmp_path / "semantic-output"),
+        "--save-every-epoch", "--visualize-every-epoch",
+    ])
+    assert args.cache_dir == "cache/f3"
 
     train._run_semantic_adaptation(args, torch.device("cpu"), rank=0, world_size=1)
 
@@ -363,8 +381,62 @@ def test_semantic_adaptation_deduplicates_and_selects_by_validation_accuracy(
     config = json.loads((output / "config.json").read_text())
     assert config["best_checkpoint_metric"] == "validation_top1_accuracy"
     assert config["resampler_cls_token"] is True
+    assert config["resampler_cls_to_lm"] is True
+    assert [cache.prefetch_calls for cache in caches] == [2, 2]
+    assert [cache.window_batch_size for cache in caches] == [2, 2]
+    torch.testing.assert_close(adapter.output_projection.weight, initial_projection)
     assert config["event_class_names"] == synsets
     assert (output / "f3.pt").is_file()
+    for epoch in (1, 2):
+        checkpoint = output / "checkpoints" / f"epoch_{epoch:03d}"
+        assert json.loads((checkpoint / "config.json").read_text())["epoch"] == epoch
+        assert (checkpoint / "adapter.pt").is_file() and (checkpoint / "f3.pt").is_file()
+        samples = json.loads((output / "visualizations" / f"examples_epoch_{epoch:03d}.json").read_text())
+        assert len(samples) == 2 and "class 0" in samples[0]["reference"]
+        assert (output / "visualizations" / f"examples_epoch_{epoch:03d}.html").is_file()
+    assert (output / "visualizations" / "accuracy.png").is_file()
+    assert (output / "visualizations" / "training.png").is_file()
+
+
+def test_semantic_adaptation_accepts_custom_cache_dir(tmp_path: Path) -> None:
+    args = _build_parser().parse_args([
+        "semantic-adapt", "--output-dir", str(tmp_path), "--cache-dir", str(tmp_path / "cache"),
+    ])
+    assert args.cache_dir == str(tmp_path / "cache")
+
+
+def test_instruction_epoch_checkpoints_and_prediction_visualizations(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+
+    class GeneratingLanguageModel(LanguageModel):
+        def generate(self, adapter, features, mask, question, max_new_tokens):
+            return "generated answer", 2, 1
+
+    monkeypatch.setattr(train, "NemotronLanguageModel", GeneratingLanguageModel)
+    for index in range(5, 8):
+        path = tmp_path / "event_npy" / f"{index}.npy"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(path, {
+            "x": np.array([0, 1]), "y": np.array([0, 1]),
+            "t": np.array([0, 1000]), "p": np.array([0, 1]),
+        })
+    args = _args(tmp_path, "instruction")
+    args.data_root = str(tmp_path)
+    args.epochs = 2
+    args.save_every_epoch = True
+    args.visualize_every_epoch = True
+    args.visualization_examples = 2
+    train.run_training(args)
+    output = tmp_path / "instruction"
+    for epoch in (1, 2):
+        config = json.loads((output / "checkpoints" / f"epoch_{epoch:03d}" / "config.json").read_text())
+        assert config["epoch"] == epoch
+        rows = json.loads((output / "visualizations" / f"examples_epoch_{epoch:03d}.json").read_text())
+        assert len(rows) == 2
+        assert rows[0]["prediction"] == "generated answer" and rows[0]["reference"] == "answer"
+    assert (output / "visualizations" / "training.png").is_file()
 
 
 def test_joint_training_updates_and_saves_f3(tmp_path: Path, monkeypatch) -> None:
@@ -1082,6 +1154,12 @@ def test_cls_token_semantic_checkpoint_warm_starts_stage_two(tmp_path: Path) -> 
     features = torch.randn(1, 2, 2, 2, 4)
     mask = torch.tensor([[True, True]])
     torch.testing.assert_close(target.classify(features, mask), original.classify(features, mask))
+    upgraded_config = {**config, "resampler_cls_to_lm": True}
+    upgraded = train.build_adapter(upgraded_config).eval()
+    train._initialize_adapter(upgraded, upgraded_config, tmp_path, "same")
+    assert original(features, mask)[0].shape[1] == 3
+    assert upgraded(features, mask)[0].shape[1] == 4
+    torch.testing.assert_close(upgraded.classify(features, mask), original.classify(features, mask))
 
 
 def test_conv_resampler_warm_start_adds_polarity_channels(tmp_path: Path) -> None:

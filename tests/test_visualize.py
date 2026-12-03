@@ -1,5 +1,6 @@
 import json
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -52,3 +53,21 @@ def test_visualization_creates_pngs_and_rejects_bad_values(tmp_path, monkeypatch
             assert image.size == (1100, 650) and image.format == "PNG"
     with pytest.raises(ValueError, match="finite"):
         visualize.render_training([{"epoch": 1, "train_loss": float("nan")}], tmp_path / "bad.png")
+
+
+def test_examples_render_event_polarity_and_escape_text(tmp_path):
+    event = tmp_path / "event_npy" / "scene.npy"
+    event.parent.mkdir()
+    np.save(event, {
+        "x": np.array([0, 1]), "y": np.array([0, 0]),
+        "t": np.array([0, 1]), "p": np.array([0, 1]),
+    })
+    directory = tmp_path / "visualizations"
+    rows = [{"event_data": "scene.npy", "reference": "<reference>", "prediction": "example"}]
+    visualize.render_examples(rows, tmp_path, directory, 1)
+    page = (directory / "examples_epoch_001.html").read_text()
+    assert "&lt;reference&gt;" in page and "<reference>" not in page
+    assert json.loads((directory / "examples_epoch_001.json").read_text()) == rows
+    with Image.open(next((directory / "events").glob("*.png"))) as image:
+        assert image.getpixel((0, 0)) == (0, 0, 255)
+        assert image.getpixel((1, 0)) == (255, 0, 0)

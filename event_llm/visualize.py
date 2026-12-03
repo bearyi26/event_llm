@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import html
+import io
 import json
 import math
 from pathlib import Path
@@ -96,16 +99,75 @@ def render_training(rows: list[dict], path: Path) -> None:
         if row.get("validation_loss") is not None:
             validation.append((epoch, _number(row["validation_loss"], "validation_loss")))
         phase = row.get("training_phase")
-        if previous_phase == "adapter" and phase == "joint" and boundary is None:
+        if (previous_phase, phase) in (
+            ("adapter", "joint"), ("semantic-frozen-f3", "semantic-joint")
+        ) and boundary is None:
             boundary = epoch
         previous_phase = phase
     series = [("training objective", "#2563eb", train)]
     if validation:
-        series.append(("validation answer loss", "#dc2626", validation))
+        series.append(("validation loss", "#dc2626", validation))
+    semantic = "validation_top1_accuracy" in rows[0]
     _chart(
         "Training and validation losses",
+        "Classification cross-entropy." if semantic else
         "Training may include auxiliary losses; validation is answer loss only.",
         "epoch", "loss", series, path, phase_boundary=boundary,
+    )
+
+
+def render_semantic_accuracy(rows: list[dict], path: Path) -> None:
+    series = []
+    for key, label, color in (
+        ("train_top1_accuracy", "train top-1", "#2563eb"),
+        ("validation_top1_accuracy", "validation top-1", "#dc2626"),
+        ("validation_top5_accuracy", "validation top-5", "#16a34a"),
+    ):
+        series.append((label, color, [
+            (_number(row["epoch"], "epoch"), _number(row[key], key)) for row in rows
+        ]))
+    _chart("Semantic classification accuracy", "Held-out validation streams.",
+           "epoch", "accuracy", series, path)
+
+
+def render_examples(rows: list[dict], data_root: Path, directory: Path, epoch: int) -> None:
+    from event_llm.data import resolve_event_path
+    from event_llm.review import _event_images
+
+    images = directory / "events"
+    images.mkdir(parents=True, exist_ok=True)
+    cards = []
+    for row in rows:
+        path = resolve_event_path(data_root, row["event_data"])
+        image_name = hashlib.sha256(str(path).encode()).hexdigest() + ".png"
+        image_path = images / image_name
+        if not image_path.exists():
+            png, _ = _event_images(path)
+            with Image.open(io.BytesIO(png)) as image:
+                image.save(image_path)
+        fields = "".join(
+            f"<p><strong>{html.escape(label)}:</strong> {html.escape(str(row[key]))}</p>"
+            for key, label in (
+                ("question", "Question"), ("reference", "Ground truth"),
+                ("prediction", "Prediction"),
+            ) if key in row
+        )
+        cards.append(
+            f'<section><img src="events/{image_name}" alt="Event polarity image">'
+            f'<div><p>{html.escape(row["event_data"])}</p>{fields}</div></section>'
+        )
+    page = (
+        "<!doctype html><meta charset='utf-8'><title>Validation examples</title>"
+        "<style>body{font-family:sans-serif;max-width:1100px;margin:auto}"
+        "section{display:flex;gap:20px;margin:20px 0;border-top:1px solid #ccc;padding:20px}"
+        "img{max-width:45%;height:auto;object-fit:contain;align-self:start}</style>"
+        f"<h1>Validation examples - epoch {epoch}</h1>"
+        "<p>Observed event polarity images, not predicted future events. "
+        "Red and blue represent opposite polarities.</p>" + "".join(cards)
+    )
+    (directory / f"examples_epoch_{epoch:03d}.html").write_text(page, encoding="utf-8")
+    (directory / f"examples_epoch_{epoch:03d}.json").write_text(
+        json.dumps(rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
 

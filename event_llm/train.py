@@ -79,6 +79,18 @@ def _save_checkpoint(
     config_tmp.replace(output_dir / "config.json")
 
 
+def _update_training_visualizations(output_dir: Path, semantic: bool) -> Path:
+    from event_llm.visualize import _read_rows, render_semantic_accuracy, render_training
+
+    directory = output_dir / "visualizations"
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = _read_rows(output_dir / "train_metrics.jsonl")
+    render_training(rows, directory / "training.png")
+    if semantic:
+        render_semantic_accuracy(rows, directory / "accuracy.png")
+    return directory
+
+
 def _batch_loss(
     examples: list[Example],
     feature_cache: FeatureCache,
@@ -347,7 +359,7 @@ def _semantic_batch(
     features = torch.stack([item[0] for item in items]).to(device=device, dtype=torch.float32)
     masks = torch.stack([item[1] for item in items]).to(device=device)
     targets = torch.tensor([label for _, label in batch], device=device, dtype=torch.long)
-    _, _, logits = adapter.forward_with_classification(features, masks)
+    logits = adapter.classify(features, masks)
     return F.cross_entropy(logits, targets), logits, targets
 
 
@@ -373,6 +385,8 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
         raise ValueError("Distributed training requires at least one example per rank per update")
     if args.data_workers < 0:
         raise ValueError("data-workers must be non-negative")
+    if args.visualization_examples <= 0:
+        raise ValueError("visualization-examples must be positive")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
         raise ValueError("learning-rate must be finite and positive")
     if not math.isfinite(args.f3_learning_rate) or args.f3_learning_rate <= 0:
@@ -387,6 +401,8 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
     output_dir = Path(args.output_dir)
     if any((output_dir / name).exists() for name in ("config.json", "adapter.pt", "f3.pt")):
         raise FileExistsError(f"Refusing to overwrite an existing checkpoint in {output_dir}")
+    if args.save_every_epoch and (output_dir / "checkpoints").exists():
+        raise FileExistsError(f"Refusing to overwrite checkpoints in {output_dir}")
     synsets = load_imagenet_synsets(Path(args.imagenet_synsets))
     class_names = load_imagenet_synset_names(Path(args.imagenet_synset_names), synsets)
     class_indices = {synset: index for index, synset in enumerate(synsets)}
@@ -439,6 +455,10 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
     extractor.keep_features_on_device = True
     feature_cache = FeatureCache(extractor, data_root, Path(args.cache_dir), enabled=False)
     feature_cache.window_batch_size = 1
+    validation_cache = feature_cache
+    if args.validation_data_root:
+        validation_cache = FeatureCache(extractor, validation_root, Path(args.cache_dir), enabled=False)
+        validation_cache.window_batch_size = 1
     with torch.no_grad():
         first_features, _ = feature_cache.get(train_examples[0][0])
     feature_dim = int(first_features.shape[-1])
@@ -452,16 +472,20 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
         "adapter_variant": "resampler", "resampler_queries": args.resampler_queries,
         "resampler_architecture": "spatial_downsample",
         "resampler_classifier_input": "latent", "resampler_cls_token": True,
+        "resampler_cls_to_lm": True,
         "event_class_names": synsets,
     }
     adapter = build_adapter({**extractor_config, **adapter_config}).to(device)
     if world_size > 1:
         for parameter in adapter.parameters():
             dist.broadcast(parameter.data, src=0)
+    projection_parameters = {id(parameter) for parameter in adapter.output_projection.parameters()}
+    trainable_parameters = [
+        parameter for parameter in adapter.parameters() if id(parameter) not in projection_parameters
+    ]
     optimizer = torch.optim.AdamW([
-        {"params": list(adapter.parameters()), "lr": args.learning_rate},
+        {"params": trainable_parameters, "lr": args.learning_rate},
     ])
-    trainable_parameters = list(adapter.parameters())
     output_dir.mkdir(parents=True, exist_ok=True)
     model_config = {
         **extractor_config, **adapter_config, "lm_model": DEFAULT_LM_MODEL,
@@ -543,6 +567,7 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
                 optimizer.add_param_group({"params": f3_parameters, "lr": args.f3_learning_rate})
                 trainable_parameters.extend(f3_parameters)
                 feature_cache.window_batch_size = args.f3_window_batch_size
+                validation_cache.window_batch_size = args.f3_window_batch_size
                 if rank == 0:
                     print(f"Epoch {epoch}: F3 unfrozen; semantic adaptation continues.", flush=True)
 
@@ -602,10 +627,12 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
             adapter.eval()
             validation_losses: list[float] = []
             validation_correct = validation_top5 = 0
+            visualization_rows: list[dict[str, str]] = []
             validation_started = time.perf_counter()
             group_size = args.micro_batch_size * world_size
-            if prefetch is not None:
-                prefetch_context.enter_context(prefetch(
+            validation_prefetch = getattr(validation_cache, "prefetch", None)
+            if validation_prefetch is not None:
+                prefetch_context.enter_context(validation_prefetch(
                     (example for example, _ in validation_examples[rank::world_size]),
                     args.data_workers,
                 ))
@@ -614,12 +641,22 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
                     group = validation_examples[start:start + group_size]
                     batch = group[rank::world_size]
                     if batch:
-                        loss, logits, targets = _semantic_batch(batch, feature_cache, adapter, device)
+                        loss, logits, targets = _semantic_batch(batch, validation_cache, adapter, device)
                         validation_losses.extend([float(loss.item())] * len(batch))
                         validation_correct += int((logits.argmax(dim=1) == targets).sum().item())
                         validation_top5 += int(
                             (logits.topk(5, dim=1).indices == targets[:, None]).any(dim=1).sum().item()
                         )
+                        if rank == 0 and args.visualize_every_epoch:
+                            for (example, label), predicted in zip(batch, logits.argmax(dim=1).tolist()):
+                                if len(visualization_rows) >= args.visualization_examples:
+                                    break
+                                truth, prediction = synsets[label], synsets[predicted]
+                                visualization_rows.append({
+                                    "event_data": example.event_data,
+                                    "reference": f"{class_names[truth]} ({truth})",
+                                    "prediction": f"{class_names[prediction]} ({prediction})",
+                                })
                     completed = start + len(group)
                     step = start // group_size + 1
                     if step == 1 or step % args.log_every == 0 or completed == len(validation_examples):
@@ -661,17 +698,29 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
                 or (record["validation_top1_accuracy"] == best_accuracy
                     and record["validation_loss"] < best_loss)
             )
-            if is_best and rank == 0:
-                best_accuracy = record["validation_top1_accuracy"]
-                best_loss = record["validation_loss"]
-                _save_checkpoint(
-                    output_dir, adapter,
-                    {**model_config, "training_phase": record["training_phase"],
-                     "validation_top1_accuracy": best_accuracy,
-                     "validation_top5_accuracy": record["validation_top5_accuracy"],
-                     "best_checkpoint_metric": "validation_top1_accuracy"},
-                    epoch, best_loss, extractor.model,
-                )
+            if rank == 0:
+                checkpoint_config = {
+                    **model_config, "training_phase": record["training_phase"],
+                    "validation_top1_accuracy": record["validation_top1_accuracy"],
+                    "validation_top5_accuracy": record["validation_top5_accuracy"],
+                    "best_checkpoint_metric": "validation_top1_accuracy",
+                }
+                if is_best:
+                    best_accuracy = record["validation_top1_accuracy"]
+                    best_loss = record["validation_loss"]
+                    _save_checkpoint(
+                        output_dir, adapter, checkpoint_config, epoch, best_loss, extractor.model,
+                    )
+                if args.save_every_epoch:
+                    _save_checkpoint(
+                        output_dir / "checkpoints" / f"epoch_{epoch:03d}", adapter,
+                        checkpoint_config, epoch, record["validation_loss"], extractor.model,
+                    )
+                if args.visualize_every_epoch:
+                    from event_llm.visualize import render_examples
+
+                    directory = _update_training_visualizations(output_dir, semantic=True)
+                    render_examples(visualization_rows, validation_root, directory, epoch)
             if world_size > 1:
                 dist.barrier()
     if rank == 0:
@@ -754,6 +803,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("F3 window batch size must be positive")
     if args.data_workers < 0:
         raise ValueError("Data workers must be non-negative")
+    if args.visualization_examples <= 0 or args.visualization_max_new_tokens <= 0:
+        raise ValueError("Visualization example and token counts must be positive")
     if args.f3_window_batch_size > 1 and not args.finetune_f3:
         raise ValueError("F3 window batching requires --finetune-f3")
     if not math.isfinite(args.f3_learning_rate) or args.f3_learning_rate <= 0:
@@ -829,6 +880,13 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         args.resampler_cls_token = (
             source_config.get("resampler_cls_token", False) if args.init_checkpoint else True
         )
+    if args.resampler_cls_to_lm is None:
+        args.resampler_cls_to_lm = (
+            source_config.get("resampler_cls_to_lm", False)
+            if args.init_checkpoint else args.resampler_cls_token
+        )
+    if args.resampler_cls_to_lm and not args.resampler_cls_token:
+        raise ValueError("--resampler-cls-to-lm requires --resampler-cls-token")
     if args.max_windows <= 0:
         raise ValueError("max-windows must be positive")
     encoder_config = {}
@@ -981,6 +1039,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             if source_config.get("event_class_names") else "latent"
         ),
         "resampler_cls_token": args.resampler_cls_token,
+        "resampler_cls_to_lm": args.resampler_cls_to_lm,
         "event_class_names": event_class_names,
     }
     adapter = build_adapter({**extractor_config, **adapter_config}).to(device)
@@ -988,6 +1047,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if args.mode == "diffusion":
         default_dir += "_diffusion"
     output_dir = Path(args.output_dir or default_dir)
+    if args.save_every_epoch and (output_dir / "checkpoints").exists():
+        raise FileExistsError(f"Refusing to overwrite checkpoints in {output_dir}")
     if args.init_checkpoint:
         if Path(args.init_checkpoint).resolve() == output_dir.resolve():
             raise ValueError("Use a different output directory from the initial checkpoint")
@@ -1180,26 +1241,55 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 )
 
             is_best = validation_loss is None or validation_loss < best_validation_loss
-            if is_best and rank == 0:
-                best_validation_loss = (
-                    validation_loss if validation_loss is not None else float("inf")
-                )
-                _save_checkpoint(
-                    output_dir,
-                    adapter,
-                    {
-                        **model_config,
-                        "training_phase": record["training_phase"],
-                        "f3_finetuned": bool(source_config.get("f3_finetuned", False))
-                        or record["training_phase"] == "joint",
-                    },
-                    epoch,
-                    validation_loss,
-                    f3_model if (
-                        f3_adapted or source_config.get("f3_finetuned", False)
-                        or record["training_phase"] == "joint"
-                    ) else None,
-                )
+            if rank == 0:
+                checkpoint_config = {
+                    **model_config,
+                    "training_phase": record["training_phase"],
+                    "f3_finetuned": bool(source_config.get("f3_finetuned", False))
+                    or record["training_phase"] == "joint",
+                }
+                checkpoint_f3 = f3_model if (
+                    f3_adapted or source_config.get("f3_finetuned", False)
+                    or record["training_phase"] == "joint"
+                ) else None
+                if is_best:
+                    best_validation_loss = (
+                        validation_loss if validation_loss is not None else float("inf")
+                    )
+                    _save_checkpoint(
+                        output_dir, adapter, checkpoint_config, epoch, validation_loss, checkpoint_f3,
+                    )
+                if args.save_every_epoch:
+                    _save_checkpoint(
+                        output_dir / "checkpoints" / f"epoch_{epoch:03d}",
+                        adapter, checkpoint_config, epoch, validation_loss, checkpoint_f3,
+                    )
+                if args.visualize_every_epoch:
+                    from event_llm.visualize import render_examples
+
+                    directory = _update_training_visualizations(output_dir, semantic=False)
+                    rows = []
+                    with torch.inference_mode():
+                        for example in validation_examples[:args.visualization_examples]:
+                            features, mask = validation_cache.get(example)
+                            generate = (
+                                language_model.generate_diffusion if args.mode == "diffusion"
+                                else language_model.generate
+                            )
+                            prediction, _, _ = generate(
+                                adapter, features, mask, example.question,
+                                max_new_tokens=args.visualization_max_new_tokens,
+                            )
+                            rows.append({
+                                "event_data": example.event_data, "question": example.question,
+                                "reference": example.answer, "prediction": prediction,
+                            })
+                    render_examples(
+                        rows, Path(args.validation_data_root) if args.validation_data_root else data_root,
+                        directory, epoch,
+                    )
+            if world_size > 1:
+                dist.barrier()
 
     if rank == 0:
         print(f"Saved adapter checkpoint to {output_dir / 'adapter.pt'}")
