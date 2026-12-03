@@ -160,6 +160,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum F3 windows per forward pass when fine-tuning (default: 1)",
     )
     train.add_argument("--f3-learning-rate", type=float, default=1e-6)
+    train.add_argument(
+        "--f3-compile", action=argparse.BooleanOptionalAction, default=True,
+        help="Compile F3 CUDA forward/backward paths (default: enabled)",
+    )
+    train.add_argument(
+        "--gradient-checkpointing", action="store_true",
+        help="Recompute F3 and adapter activations to save memory (default: normal autograd)",
+    )
+    train.add_argument(
+        "--data-workers", type=int, default=2,
+        help="CPU threads per rank prefetching F3 event files and windows; 0 disables prefetch",
+    )
     train.add_argument("--f3-checkpoint", default=None, help="F3-only pilot checkpoint; trains a fresh adapter")
     train.add_argument(
         "--f3-preserve-aspect-ratio", action=argparse.BooleanOptionalAction, default=None,

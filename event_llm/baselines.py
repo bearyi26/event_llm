@@ -173,6 +173,8 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
             crop_sensor=config.get("f3_crop_sensor", False),
             pool_mode=config.get("f3_pool_mode", "avg"),
             raw_features=config.get("f3_raw_features", False),
+            compile_model=config.get("f3_compile", False),
+            gradient_checkpointing=config.get("gradient_checkpointing", False),
         )
     if backend == "voxel":
         return VoxelFeatureExtractor(window_ms, max_windows, pool_size)
@@ -225,6 +227,7 @@ def build_adapter(config: dict[str, Any]) -> nn.Module:
                 architecture=config.get("resampler_architecture", "legacy"),
                 classifier_input=config.get("resampler_classifier_input", "projected"),
                 input_size=tuple(config["f3_input_size"]) if config.get("f3_input_size") else None,
+                gradient_checkpointing=config.get("gradient_checkpointing", False),
             )
         raise ValueError(f"Unknown F3 adapter variant: {variant!r}")
     if backend == "voxel":

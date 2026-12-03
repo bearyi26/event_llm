@@ -167,12 +167,32 @@ while the full dataset is downloading.
 For experimental joint F3 and adapter training, add `--finetune-f3`.
 Nemotron stays frozen; the F3 future-event prediction
 head is not used by the answer loss. F3 features are recomputed instead of
-cached, and activation checkpointing reduces memory at the cost of extra
-compute. Checkpoints include both `adapter.pt` and `f3.pt`, which must be
+cached. New training runs compile F3 on CUDA and use normal autograd, retaining
+activations rather than recomputing them. Compilation has an initial warm-up
+cost and may change floating-point results slightly, including generated text.
+Use `--no-f3-compile` for eager F3. If memory is insufficient, enable
+`--gradient-checkpointing` to recompute F3 and adapter spatial-encoder
+activations, or reduce the micro-batch/window-batch size.
+Checkpoints include both `adapter.pt` and `f3.pt`, which must be
 kept with `config.json` for evaluation. Feature caching is disabled for these
 checkpoints, including validation and later training from them. Warm starts
 load weights, not optimizer state. This is a separate experiment from the
 proposal's frozen-F3 baseline and does not guarantee better predictions.
+
+F3 event-file loading and CPU window preparation are prefetched by two threads
+per rank by default (`--data-workers 2`). The bounded queue holds at most twice
+that many pending clips; GPU feature extraction and autograd stay on the main
+training thread. Results retain training order and loader errors propagate.
+Use `--data-workers 0` for synchronous loading. This overlaps CPU preparation
+with GPU work; it does not introduce a separate CUDA transfer stream.
+Compilation, checkpointing and worker settings are recorded in new checkpoints;
+older checkpoints retain eager evaluation unless their config enables compilation.
+Normal joint training with three windows and all losses exceeded a 32 GB
+RTX 5090 at micro-batch size 4 in a diagnostic; start with
+`--micro-batch-size 2 --gradient-accumulation-steps 32` for normal autograd.
+The global accumulation-group size stays 32, but the grounding pairs change
+with the micro-batch size. Use `--gradient-checkpointing` if retaining
+micro-batch size 4 is required.
 
 For joint fine-tuning, `--f3-window-batch-size 2` batches up to two nonempty
 event windows through F3 at a time; the default of 1 retains sequential

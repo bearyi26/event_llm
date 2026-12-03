@@ -80,8 +80,9 @@ def test_real_batch_matches_sequential_outputs_and_gradients_without_cross_sampl
 
 @pytest.mark.parametrize("window_batch_size", [2, 3])
 @pytest.mark.parametrize("polarity", [False, True])
+@pytest.mark.parametrize("gradient_checkpointing", [False, True])
 def test_joint_f3_window_batches_match_sequential_features_and_gradients(
-    tmp_path, window_batch_size, polarity,
+    tmp_path, window_batch_size, polarity, gradient_checkpointing,
 ):
     event_root = tmp_path / "event_npy"
     event_root.mkdir()
@@ -106,6 +107,7 @@ def test_joint_f3_window_batches_match_sequential_features_and_gradients(
         result.preserve_aspect_ratio, result.center_sensor = True, False
         result.reverse_time, result.crop_sensor, result.pool_mode = True, True, "avgmax"
         result.polarity_features, result.trainable = polarity, True
+        result.gradient_checkpointing = gradient_checkpointing
         return result
 
     sequential = [extractor(original).extract(path) for path in paths]
@@ -123,6 +125,114 @@ def test_joint_f3_window_batches_match_sequential_features_and_gradients(
             assert right.grad is None
         else:
             torch.testing.assert_close(left.grad, right.grad, rtol=2e-3, atol=2e-5)
+
+
+@pytest.mark.parametrize("window_batch_size", [1, 2])
+def test_f3_prefetch_overlaps_cpu_preparation_preserves_order_and_gradients(tmp_path, window_batch_size):
+    import threading
+
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.model = torch.nn.Linear(1, 1, bias=False)
+    extractor.trainable = True
+    ready = threading.Event()
+    main_thread = threading.get_ident()
+    calls = []
+
+    def prepare(path):
+        assert threading.get_ident() != main_thread
+        calls.append(path.name)
+        if path.name == "1.npy":
+            ready.set()
+        return [(0, np.array([[float(path.stem)]], dtype=np.float32), None)]
+
+    def extract(windows):
+        assert threading.get_ident() == main_thread
+        value = torch.from_numpy(windows[0][1])
+        return extractor.model(value), torch.tensor([True])
+
+    extractor._prepare_windows = prepare
+    extractor.extract_prepared = extract
+    extractor.extract_prepared_batch = lambda batches, size: [extract(batch) for batch in batches]
+    cache = FeatureCache(extractor, tmp_path, tmp_path / "cache", enabled=False)
+    cache.window_batch_size = window_batch_size
+    examples = [Example(str(i), f"{i}.npy", "q", "a") for i in range(5)]
+    (tmp_path / "event_npy").mkdir()
+    for example in examples:
+        (tmp_path / "event_npy" / example.event_data).touch()
+    with cache.prefetch(examples, workers=1):
+        assert ready.wait(timeout=5), "Second file should be prepared before the first GPU request"
+        outputs = cache.get_many(examples[:2]) + cache.get_many(examples[2:])
+    assert calls == [f"{i}.npy" for i in range(5)]
+    assert cache._pending is None
+    expected = extractor.model(torch.arange(5, dtype=torch.float32).reshape(-1, 1))
+    torch.testing.assert_close(torch.cat([value for value, _ in outputs]), expected)
+    sum(value.sum() for value, _ in outputs).backward()
+    torch.testing.assert_close(extractor.model.weight.grad, torch.tensor([[10.]]))
+
+
+def test_f3_prefetch_propagates_loader_errors_and_cleans_up(tmp_path):
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.trainable = True
+
+    def fail(path):
+        raise ValueError(f"Bad event file: {path.name}")
+
+    extractor._prepare_windows = fail
+    (tmp_path / "event_npy").mkdir()
+    path = tmp_path / "event_npy" / "bad.npy"
+    path.touch()
+    example = Example("bad", path.name, "q", "a")
+    cache = FeatureCache(extractor, tmp_path, tmp_path / "cache", enabled=False)
+    with pytest.raises(ValueError, match="Bad event file"):
+        with cache.prefetch([example], workers=1):
+            cache.get(example)
+    assert cache._pending is None
+
+
+def test_compiled_window_batch_can_import_hub_encoder(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+
+    name = "test_event_llm_f3_hub"
+    source = tmp_path / f"{name}.py"
+    source.write_text(
+        "import torch\n"
+        "class Encoder(torch.nn.Module):\n"
+        "    def forward(self, points):\n"
+        "        return torch.sin(points[..., :2])\n"
+        "class Model(torch.nn.Module):\n"
+        "    w, h = 4, 3\n"
+        "    variable_mode, use_upsampling, run_downsampled = True, False, None\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.multi_hash_encoder = Encoder()\n"
+        "        self.downsample_layers = torch.nn.ModuleList([torch.nn.Identity()])\n"
+        "        self.stages = torch.nn.ModuleList([torch.nn.Identity()])\n"
+        "    def forward(self, points, counts):\n"
+        "        return self.multi_hash_encoder(points)\n"
+    )
+    spec = importlib.util.spec_from_file_location(name, source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.model = module.Model()
+    extractor.pool_size = 2
+    extractor.raw_features = False
+    extractor._batch_forward = torch.compile(f3_batched_spatial_features, backend="eager", fullgraph=True)
+    points = torch.rand(5, 4, requires_grad=True)
+    counts = torch.tensor([2, 3])
+    expected = f3_batched_spatial_features(extractor.model, points, counts).permute(0, 2, 3, 1)
+    try:
+        actual, _ = extractor._window_features_batch(points, counts, [None, None])
+        assert name in sys.modules
+        torch.testing.assert_close(actual, torch.stack([
+            extractor._pool_field(expected[i:i + 1], None)[0] for i in range(2)
+        ]))
+        actual.sum().backward()
+        assert points.grad is not None and torch.isfinite(points.grad).all()
+    finally:
+        sys.modules.pop(name, None)
 
 
 def test_unpooled_f3_window_batches_match_sequential_features_and_gradients(tmp_path):

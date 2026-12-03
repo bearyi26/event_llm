@@ -79,12 +79,14 @@ def test_resampler_compresses_tokens_masks_windows_and_trains() -> None:
     assert torch.isfinite(features.grad).all()
 
 
-def test_spatial_downsample_preserves_rectangular_grid_and_masks() -> None:
+@pytest.mark.parametrize("gradient_checkpointing", [False, True])
+def test_spatial_downsample_preserves_rectangular_grid_and_masks(gradient_checkpointing) -> None:
     adapter = ResamplerEventAdapter(
         feature_dim=32, lm_hidden_size=12, max_windows=3,
         adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
         num_queries=5, num_event_classes=3,
         architecture="spatial_downsample", input_size=(640, 480),
+        gradient_checkpointing=gradient_checkpointing,
     ).eval()
     features = torch.randn(1, 3, 640, 480, 32, requires_grad=True)
     mask = torch.tensor([[True, True, False]])

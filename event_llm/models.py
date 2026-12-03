@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import math
 import os
-from collections.abc import Mapping
-from contextlib import nullcontext
+import sys
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Protocol
 
@@ -24,6 +28,7 @@ LEGACY_F3_MODEL = "1280x720x20_patchff_ds1_small"
 DEFAULT_F3_MODEL = "640x480x20_patchff_ds1_small"
 VGA_F3_CHECKPOINT = "https://richeek-penn.s3.amazonaws.com/prolev/ff/patchff_fulldsec_small_20ms.pth"
 DEFAULT_LM_MODEL = "nvidia/Nemotron-Labs-Diffusion-3B"
+PreparedWindows = list[tuple[int, np.ndarray, tuple[float, float, float, float] | None]]
 
 
 class FeatureExtractor(Protocol):
@@ -71,6 +76,8 @@ class F3FeatureExtractor:
         crop_sensor: bool = True,
         pool_mode: str = "avgmax",
         raw_features: bool = True,
+        compile_model: bool = True,
+        gradient_checkpointing: bool = False,
     ) -> None:
         self.device = device
         self.model_name = model_name
@@ -89,6 +96,8 @@ class F3FeatureExtractor:
         self.pool_mode = pool_mode
         self.raw_features = raw_features
         self.checkpoint_identity = ""
+        self.gradient_checkpointing = gradient_checkpointing
+        self.compile_enabled = compile_model and device.type == "cuda"
         if center_sensor and self.preserve_aspect_ratio:
             raise ValueError("Sensor centering and aspect-ratio scaling are mutually exclusive")
         if pool_mode not in ("avg", "avgmax") and not (raw_features and pool_mode == "none"):
@@ -122,6 +131,11 @@ class F3FeatureExtractor:
         self.model.eval()
         for parameter in self.model.parameters():
             parameter.requires_grad_(False)
+        # Keep the canonical module for optimizer access and unprefixed checkpoints.
+        self._forward_model = torch.compile(self.model) if self.compile_enabled else self.model
+        self._batch_forward = (
+            torch.compile(f3_batched_spatial_features) if self.compile_enabled else None
+        )
 
     def enable_training(self) -> None:
         self.trainable = True
@@ -135,7 +149,7 @@ class F3FeatureExtractor:
         self, points: torch.Tensor, event_counts: torch.Tensor,
         region: tuple[float, float, float, float] | None,
     ) -> tuple[torch.Tensor, tuple[float, float, float, float]]:
-        features = self.model(points, event_counts)
+        features = getattr(self, "_forward_model", self.model)(points, event_counts)
         if isinstance(features, (tuple, list)):
             features = features[-1]
         if not isinstance(features, torch.Tensor) or features.ndim != 4:
@@ -171,7 +185,7 @@ class F3FeatureExtractor:
 
     def _prepare_windows(
         self, event_file: Path,
-    ) -> list[tuple[int, np.ndarray, tuple[float, float, float, float] | None]]:
+    ) -> PreparedWindows:
         event_data = load_event_stream(event_file)
         sensor_size = getattr(self, "sensor_size", None)
         width, height = event_sensor_size(event_data, sensor_size)
@@ -237,7 +251,9 @@ class F3FeatureExtractor:
         return torch.cat((pooled, polarity_grid), dim=-1)
 
     def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
-        windows = self._prepare_windows(event_file)
+        return self.extract_prepared(self._prepare_windows(event_file))
+
+    def extract_prepared(self, windows: PreparedWindows) -> tuple[torch.Tensor, torch.Tensor]:
         feature_rows: list[torch.Tensor | None] = [None] * self.max_windows
         feature_dim: int | None = None
 
@@ -251,7 +267,7 @@ class F3FeatureExtractor:
                     dtype=torch.long,
                     device=self.device,
                 )
-                if trainable and torch.is_grad_enabled():
+                if trainable and torch.is_grad_enabled() and getattr(self, "gradient_checkpointing", False):
                     field, bounds = checkpoint(
                         self._window_features, points, event_counts, region,
                         use_reentrant=False,
@@ -263,7 +279,7 @@ class F3FeatureExtractor:
                 feature_rows[index] = field.to(torch.float16) if keep_device else field.cpu().to(torch.float16)
 
         if feature_dim is None:
-            raise RuntimeError(f"No non-empty event windows found in {event_file}")
+            raise RuntimeError("No non-empty prepared event windows")
         valid_row = next(row for row in feature_rows if row is not None)
         if any(row is not None and row.shape[-1] != feature_dim for row in feature_rows):
             raise RuntimeError("F3 returned inconsistent feature dimensions")
@@ -282,7 +298,29 @@ class F3FeatureExtractor:
         if counts.numel() == 1:
             field, bounds = self._window_features(points, counts, regions[0])
             return field.unsqueeze(0), [bounds]
-        fields = f3_batched_spatial_features(self.model, points, counts).permute(0, 2, 3, 1)
+        forward = getattr(self, "_batch_forward", None)
+        if forward is not None:
+            # Hub loads hubconf without registering it; Dynamo needs an importable
+            # module when tracing its encoder from our batched entry point.
+            module_name = type(self.model).__module__
+            source = self.model.forward.__globals__["__file__"]
+            if module_name not in sys.modules:
+                spec = importlib.util.spec_from_file_location(module_name, source)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Cannot import F3 module from {source}")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except Exception:
+                    del sys.modules[module_name]
+                    raise
+            elif getattr(sys.modules[module_name], "__file__", None) != source:
+                raise ImportError(f"F3 module name {module_name!r} is already used by another source")
+        fields = (
+            forward(self.model, points, counts) if forward is not None
+            else f3_batched_spatial_features(self.model, points, counts)
+        ).permute(0, 2, 3, 1)
         if getattr(self, "raw_features", False):
             if tuple(fields.shape[1:3]) != (640, 480):
                 raise ValueError("Raw F3 features must have spatial dimensions 640x480")
@@ -296,13 +334,20 @@ class F3FeatureExtractor:
         if window_batch_size <= 0:
             raise ValueError("F3 window batch size must be positive")
         prepared = [self._prepare_windows(path) for path in event_files]
+        return self.extract_prepared_batch(prepared, window_batch_size)
+
+    def extract_prepared_batch(
+        self, prepared: list[PreparedWindows], window_batch_size: int,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        if window_batch_size <= 0:
+            raise ValueError("F3 window batch size must be positive")
         windows = [
             (example, index, points, region)
             for example, sample in enumerate(prepared)
             for index, points, region in sample
         ]
         rows: list[list[torch.Tensor | None]] = [
-            [None] * self.max_windows for _ in event_files
+            [None] * self.max_windows for _ in prepared
         ]
         trainable = getattr(self, "trainable", False)
         keep_device = trainable or getattr(self, "keep_features_on_device", False)
@@ -312,7 +357,7 @@ class F3FeatureExtractor:
                 points = torch.from_numpy(np.concatenate([item[2] for item in group])).to(self.device)
                 counts = torch.tensor([len(item[2]) for item in group], dtype=torch.long, device=self.device)
                 regions = [item[3] for item in group]
-                if trainable and torch.is_grad_enabled():
+                if trainable and torch.is_grad_enabled() and getattr(self, "gradient_checkpointing", False):
                     fields, bounds = checkpoint(self._window_features_batch, points, counts, regions, use_reentrant=False)
                 else:
                     fields, bounds = self._window_features_batch(points, counts, regions)
@@ -341,8 +386,56 @@ class FeatureCache:
         self.cache_dir = cache_dir
         self.enabled = enabled
         self.window_batch_size = 1
+        self._pending: deque[tuple[Path, Future[PreparedWindows]]] | None = None
+        self._submit_next: Callable[[], None] | None = None
         if enabled and getattr(extractor, "trainable", False):
             raise ValueError("Feature caching cannot be used while F3 is trainable")
+
+    @contextmanager
+    def prefetch(self, examples: Iterable[Example], workers: int = 2) -> Iterator[None]:
+        if workers < 0:
+            raise ValueError("Data workers must be non-negative")
+        if workers == 0 or self.enabled or not isinstance(self.extractor, F3FeatureExtractor):
+            yield
+            return
+        if self._pending is not None:
+            raise RuntimeError("Feature prefetch is already active")
+        iterator = iter(examples)
+        extractor = self.extractor
+        pending: deque[tuple[Path, Future[PreparedWindows]]] = deque()
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="event-loader") as executor:
+            def submit_next() -> None:
+                example = next(iterator, None)
+                if example is not None:
+                    path = resolve_event_path(self.data_root, example.event_data)
+                    pending.append((path, executor.submit(extractor._prepare_windows, path)))
+
+            self._pending = pending
+            self._submit_next = submit_next
+            try:
+                for _ in range(2 * workers):
+                    submit_next()
+                yield
+            finally:
+                for _, future in pending:
+                    future.cancel()
+                self._pending = None
+                self._submit_next = None
+
+    def _prepared(self, path: Path) -> PreparedWindows:
+        if not isinstance(self.extractor, F3FeatureExtractor):
+            raise TypeError("Prepared windows require F3")
+        if self._pending is None:
+            return self.extractor._prepare_windows(path)
+        if not self._pending:
+            raise RuntimeError("Prefetch input exhausted before feature requests")
+        expected, future = self._pending.popleft()
+        if expected != path:
+            raise RuntimeError(f"Prefetch order mismatch: expected {expected}, requested {path}")
+        windows = future.result()
+        assert self._submit_next is not None
+        self._submit_next()
+        return windows
 
     def _cache_path(self, example: Example, event_file: Path) -> Path:
         stat = event_file.stat()
@@ -384,13 +477,16 @@ class FeatureCache:
         event_file = resolve_event_path(self.data_root, example.event_data)
         if not event_file.is_file():
             raise FileNotFoundError(f"Event data is missing: {event_file}")
-        cache_file = self._cache_path(example, event_file)
-        if self.enabled and cache_file.is_file():
+        cache_file = self._cache_path(example, event_file) if self.enabled else None
+        if cache_file is not None and cache_file.is_file():
             payload = torch.load(cache_file, map_location="cpu", weights_only=True)
             return payload["features"], payload["window_mask"]
 
-        features, window_mask = self.extractor.extract(event_file)
-        if self.enabled:
+        if self._pending is not None and isinstance(self.extractor, F3FeatureExtractor):
+            features, window_mask = self.extractor.extract_prepared(self._prepared(event_file))
+        else:
+            features, window_mask = self.extractor.extract(event_file)
+        if cache_file is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             temporary_file = cache_file.with_suffix(f".{os.getpid()}.tmp")
             torch.save(
@@ -409,7 +505,8 @@ class FeatureCache:
         for event_file in event_files:
             if not event_file.is_file():
                 raise FileNotFoundError(f"Event data is missing: {event_file}")
-        return self.extractor.extract_batch(event_files, self.window_batch_size)
+        prepared = [self._prepared(path) for path in event_files]
+        return self.extractor.extract_prepared_batch(prepared, self.window_batch_size)
 
 
 class EventAdapter(nn.Module):
@@ -515,6 +612,7 @@ class ResamplerEventAdapter(nn.Module):
         architecture: str = "conv_mlp",
         classifier_input: str = "latent",
         input_size: tuple[int, int] | None = None,
+        gradient_checkpointing: bool = False,
     ) -> None:
         super().__init__()
         if num_queries <= 0 or transformer_layers <= 0:
@@ -532,6 +630,7 @@ class ResamplerEventAdapter(nn.Module):
         self.num_queries = num_queries
         self.architecture = architecture
         self.classifier_input = classifier_input
+        self.gradient_checkpointing = gradient_checkpointing
         if architecture == "spatial_downsample":
             if input_size != (640, 480):
                 raise ValueError("Spatial downsampling requires 640x480 F3 features")
@@ -611,7 +710,7 @@ class ResamplerEventAdapter(nn.Module):
             tokens = self.input_projection(features.reshape(batch, -1, channels).float())
         else:
             spatial = features.reshape(batch * windows, height, width, channels).permute(0, 3, 1, 2)
-            if self.architecture == "spatial_downsample" and torch.is_grad_enabled():
+            if self.gradient_checkpointing and torch.is_grad_enabled():
                 spatial = checkpoint(self.spatial_encoder, spatial.float(), use_reentrant=False)
             else:
                 spatial = self.spatial_encoder(spatial.float())

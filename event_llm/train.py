@@ -8,7 +8,7 @@ import random
 import re
 import time
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -373,6 +373,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("freeze-f3-epochs must be smaller than epochs so joint training can occur")
     if args.f3_window_batch_size <= 0:
         raise ValueError("F3 window batch size must be positive")
+    if args.data_workers < 0:
+        raise ValueError("Data workers must be non-negative")
     if args.f3_window_batch_size > 1 and not args.finetune_f3:
         raise ValueError("F3 window batching requires --finetune-f3")
     if not math.isfinite(args.f3_learning_rate) or args.f3_learning_rate <= 0:
@@ -468,6 +470,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     extractor_config = {
         "backend": args.backend,
         "f3_model": args.f3_model,
+        "f3_compile": args.f3_compile,
+        "gradient_checkpointing": args.gradient_checkpointing,
         "clip_model": args.clip_model,
         "window_ms": args.window_ms,
         "max_windows": args.max_windows,
@@ -622,6 +626,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "epochs": args.epochs,
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "micro_batch_size": args.micro_batch_size,
+        "data_workers": args.data_workers,
         "learning_rate": args.learning_rate,
         "finetune_f3": args.finetune_f3,
         "freeze_f3_epochs": args.freeze_f3_epochs,
@@ -649,7 +654,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     }
     metrics_context = metrics_file.open("w", encoding="utf-8") if rank == 0 else nullcontext(None)
     progress_context = progress_file.open("w", encoding="utf-8") if rank == 0 else nullcontext(None)
-    with metrics_context as metrics_handle, progress_context as progress_handle:
+    with metrics_context as metrics_handle, progress_context as progress_handle, ExitStack() as prefetch_context:
         for epoch in range(1, args.epochs + 1):
             if world_size > 1:
                 dist.barrier()
@@ -670,6 +675,14 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             shuffled = list(train_examples)
             random.Random(args.seed + epoch).shuffle(shuffled)
             train_losses: list[float] = []
+            prefetch = getattr(feature_cache, "prefetch", None)
+            if prefetch is not None:
+                local_examples = (
+                    example
+                    for start in range(0, len(shuffled), args.gradient_accumulation_steps)
+                    for example in shuffled[start:start + args.gradient_accumulation_steps][rank::world_size]
+                )
+                prefetch_context.enter_context(prefetch(local_examples, args.data_workers))
 
             for group_start in range(0, len(shuffled), args.gradient_accumulation_steps):
                 group = shuffled[
@@ -709,12 +722,16 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         completed, len(shuffled), train_losses, epoch_started,
                     )
 
+            prefetch_context.close()
             validation_loss: float | None = None
             if validation_examples:
                 adapter.eval()
                 validation_losses: list[float] = []
                 validation_started = time.perf_counter()
                 validation_group_size = args.micro_batch_size * world_size
+                prefetch = getattr(validation_cache, "prefetch", None)
+                if prefetch is not None:
+                    prefetch_context.enter_context(prefetch(validation_examples[rank::world_size], args.data_workers))
                 with torch.no_grad():
                     for start in range(0, len(validation_examples), validation_group_size):
                         group = validation_examples[start:start + validation_group_size]
@@ -729,6 +746,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                                 progress_handle, rank, world_size, device, epoch, "validation",
                                 completed, len(validation_examples), validation_losses, validation_started,
                             )
+                prefetch_context.close()
                 totals = torch.tensor(
                     [sum(validation_losses), len(validation_losses)], device=device, dtype=torch.float64
                 )

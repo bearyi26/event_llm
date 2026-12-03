@@ -1,5 +1,6 @@
 import hashlib
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -12,9 +13,20 @@ from event_llm.data import Example, event_class_id
 
 class Cache:
     def __init__(self, *args, **kwargs):
-        pass
+        self.pending = None
+
+    @contextmanager
+    def prefetch(self, examples, workers):
+        self.pending = list(examples)
+        try:
+            yield
+            assert not self.pending
+        finally:
+            self.pending = None
 
     def get(self, example):
+        if self.pending is not None:
+            assert self.pending.pop(0) == example
         return torch.tensor([float(example.id) + 1]), torch.tensor([True])
 
 
