@@ -133,6 +133,31 @@ def test_shared_classification_forward_matches_separate_eval_passes(variant) -> 
     torch.testing.assert_close(logits, expected_logits)
 
 
+def test_cls_token_is_shared_with_all_language_queries_and_classifier():
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, lm_hidden_size=12, max_windows=2, pool_size=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_queries=128, num_event_classes=5, cls_token=True,
+    ).eval()
+    features = torch.randn(2, 2, 2, 2, 4)
+    mask = torch.tensor([[True, False], [True, True]])
+    query_shapes = []
+    adapter.cross_attention.register_forward_pre_hook(
+        lambda _, inputs: query_shapes.append(tuple(inputs[0].shape))
+    )
+    output, output_mask, logits = adapter.forward_with_classification(features, mask)
+    assert query_shapes == [(2, 129, 16)]
+    assert output.shape == (2, 128, 12)
+    assert output_mask.shape == (2, 128)
+    assert logits.shape == (2, 5)
+    (output.square().mean() + logits.square().mean()).backward()
+    assert adapter.cls_query.grad.abs().sum() > 0
+    assert adapter.queries.grad.abs().sum() > 0
+    assert adapter.classifier_norm.weight.grad.abs().sum() > 0
+    assert adapter.event_classifier.weight.grad.abs().sum() > 0
+    torch.testing.assert_close(adapter.classify(features, mask), logits.detach())
+
+
 def test_resampler_factory_restores_query_count() -> None:
     config = dict(
         backend="f3", adapter_variant="resampler", feature_dim=4, lm_hidden_size=12,
@@ -148,6 +173,19 @@ def test_resampler_factory_restores_query_count() -> None:
     assert adapter.architecture == "legacy"
     with pytest.raises(ValueError, match="num_queries"):
         baselines.build_adapter({**config, "resampler_queries": 0})
+
+
+def test_resampler_factory_restores_cls_query_configuration():
+    config = dict(
+        backend="f3", adapter_variant="resampler", feature_dim=4, lm_hidden_size=12,
+        max_windows=2, pool_size=3, adapter_hidden_size=16, attention_heads=4,
+        transformer_layers=1, resampler_queries=7, resampler_cls_token=True,
+        resampler_architecture="legacy", event_class_names=["n00000001", "n00000002"],
+    )
+    adapter = baselines.build_adapter(config)
+    assert adapter.cls_token and adapter.cls_query.shape == (1, 1, 16)
+    restored = baselines.build_adapter(config)
+    restored.load_state_dict(adapter.state_dict(), strict=True)
 
 
 def test_embedding_rms_excludes_masked_event_tokens() -> None:

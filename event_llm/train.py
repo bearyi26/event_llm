@@ -21,13 +21,17 @@ from event_llm.data import (
     DEFAULT_F3_SENSOR_SIZE,
     Example,
     event_class_id,
+    load_imagenet_synsets,
+    load_imagenet_synset_names,
     load_eventgpt_examples,
     read_reviewed_examples,
+    resolve_event_path,
     select_train_validation_examples,
 )
 from event_llm.baselines import build_adapter, build_extractor, load_finetuned_f3
 from event_llm.models import (
     DEFAULT_F3_MODEL,
+    DEFAULT_LM_MODEL,
     LEGACY_F3_MODEL,
     FeatureCache,
     F3FeatureExtractor,
@@ -167,9 +171,12 @@ def _initialize_adapter(
         "lm_hidden_size", "max_windows",
         "adapter_hidden_size", "attention_heads", "transformer_layers",
         "backend", "f3_model", "window_ms", "lm_model", "mode",
+        "resampler_cls_token",
     )
     for key in keys:
-        if source.get(key) != config.get(key):
+        source_value = source.get(key, False) if key == "resampler_cls_token" else source.get(key)
+        target_value = config.get(key, False) if key == "resampler_cls_token" else config.get(key)
+        if source_value != target_value:
             raise ValueError(f"Initial checkpoint {key} does not match the requested configuration")
     if source.get("test_sha256") != test_hash:
         raise ValueError("Initial checkpoint was not trained with the same fixed test set")
@@ -297,6 +304,378 @@ def run_training(args: Any) -> None:
         )
     finally:
         dist.destroy_process_group()
+
+
+def run_semantic_adaptation(args: Any) -> None:
+    if not args.distributed:
+        device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
+        _run_semantic_adaptation(args, device, rank=0, world_size=1)
+        return
+    if args.device is not None:
+        raise ValueError("Do not pass --device with --distributed; torchrun assigns GPUs")
+    if not torch.cuda.is_available() or "LOCAL_RANK" not in os.environ:
+        raise ValueError("--distributed requires CUDA and a torchrun launch")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="nccl", device_id=torch.device("cuda", local_rank))
+    try:
+        _run_semantic_adaptation(
+            args, torch.device("cuda", local_rank), dist.get_rank(), dist.get_world_size(),
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def _unique_labeled_examples(
+    examples: list[Example], data_root: Path, class_indices: dict[str, int],
+) -> list[tuple[Example, int]]:
+    selected: dict[Path, tuple[Example, int]] = {}
+    for example in examples:
+        label = class_indices.get(event_class_id(example.event_data))
+        if label is None:
+            continue
+        path = resolve_event_path(data_root, example.event_data)
+        selected.setdefault(path, (example, label))
+    return list(selected.values())
+
+
+def _semantic_batch(
+    batch: list[tuple[Example, int]], cache: FeatureCache,
+    adapter: ResamplerEventAdapter, device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    items = cache.get_many([example for example, _ in batch])
+    features = torch.stack([item[0] for item in items]).to(device=device, dtype=torch.float32)
+    masks = torch.stack([item[1] for item in items]).to(device=device)
+    targets = torch.tensor([label for _, label in batch], device=device, dtype=torch.long)
+    _, _, logits = adapter.forward_with_classification(features, masks)
+    return F.cross_entropy(logits, targets), logits, targets
+
+
+def _semantic_totals(
+    values: tuple[float, int, int, int], device: torch.device, world_size: int,
+) -> tuple[float, int, int, int]:
+    totals = torch.tensor(values, dtype=torch.float64, device=device)
+    if world_size > 1:
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+    loss_sum, count, top1, top5 = totals.tolist()
+    return loss_sum, int(count), int(top1), int(top5)
+
+
+def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_size: int) -> None:
+    if args.epochs <= 0 or args.train_limit <= 0 or args.validation_limit <= 0:
+        raise ValueError("epochs and train/validation limits must be positive")
+    if args.freeze_f3_epochs < 0 or args.freeze_f3_epochs >= args.epochs:
+        raise ValueError("freeze-f3-epochs must be non-negative and smaller than epochs")
+    if (args.micro_batch_size <= 0 or args.gradient_accumulation_steps <= 0
+            or args.log_every <= 0 or args.max_windows <= 0 or args.f3_window_batch_size <= 0):
+        raise ValueError("batch, accumulation, logging, window, and F3 window sizes must be positive")
+    if world_size > 1 and args.gradient_accumulation_steps < 2 * world_size:
+        raise ValueError("Distributed training requires at least one example per rank per update")
+    if args.data_workers < 0:
+        raise ValueError("data-workers must be non-negative")
+    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        raise ValueError("learning-rate must be finite and positive")
+    if not math.isfinite(args.f3_learning_rate) or args.f3_learning_rate <= 0:
+        raise ValueError("f3-learning-rate must be finite and positive")
+    if not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0:
+        raise ValueError("max-grad-norm must be finite and positive")
+    if args.resampler_queries <= 0 or args.attention_heads <= 0:
+        raise ValueError("resampler-queries and attention-heads must be positive")
+    if args.adapter_hidden_size % args.attention_heads:
+        raise ValueError("adapter-hidden-size must be divisible by attention-heads")
+
+    output_dir = Path(args.output_dir)
+    if any((output_dir / name).exists() for name in ("config.json", "adapter.pt", "f3.pt")):
+        raise FileExistsError(f"Refusing to overwrite an existing checkpoint in {output_dir}")
+    synsets = load_imagenet_synsets(Path(args.imagenet_synsets))
+    class_names = load_imagenet_synset_names(Path(args.imagenet_synset_names), synsets)
+    class_indices = {synset: index for index, synset in enumerate(synsets)}
+    data_root, test_file = Path(args.data_root), Path(args.test_jsonl)
+    if not Path(args.annotations).is_file():
+        raise FileNotFoundError(f"EventGPT annotation JSON was not found: {args.annotations}")
+    if not test_file.is_file():
+        raise FileNotFoundError(f"Reviewed test JSONL was not found: {test_file}")
+    examples = load_eventgpt_examples(Path(args.annotations))
+    test_examples = read_reviewed_examples(test_file, expected_count=args.test_count)
+    split = None
+    if rank == 0:
+        split = select_train_validation_examples(
+            examples, test_examples, data_root, args.train_limit, args.validation_limit,
+            args.validation_fraction, args.seed,
+            validation_data_root=(
+                Path(args.validation_data_root) if args.validation_data_root else None
+            ),
+        )
+    if world_size > 1:
+        shared_split = [split]
+        dist.broadcast_object_list(shared_split, src=0, device=device)
+        split = shared_split[0]
+    if split is None:
+        raise RuntimeError("Classification split was not distributed")
+    train_rows, validation_rows, missing_count = split
+    validation_root = Path(args.validation_data_root) if args.validation_data_root else data_root
+    train_examples = _unique_labeled_examples(train_rows, data_root, class_indices)
+    validation_examples = _unique_labeled_examples(validation_rows, validation_root, class_indices)
+    if len(train_examples) < 2 or not validation_examples:
+        raise ValueError(
+            "ImageNet classification requires at least two unique labeled training streams "
+            "and one unique labeled validation stream"
+        )
+    if len({label for _, label in train_examples}) < 2:
+        raise ValueError("ImageNet classification requires at least two training classes")
+
+    _set_seed(args.seed)
+    extractor_config = {
+        "backend": "f3", "f3_model": DEFAULT_F3_MODEL,
+        "f3_compile": args.f3_compile, "gradient_checkpointing": False,
+        "window_ms": args.window_ms, "max_windows": args.max_windows,
+        "pool_size": 24, "f3_preserve_aspect_ratio": False,
+        "f3_polarity_features": False, "f3_crop_sensor": True,
+        "f3_pool_mode": "none", "f3_raw_features": True,
+        "f3_input_size": [640, 480], "f3_reverse_time": True,
+        "f3_center_sensor": False, "f3_sensor_size": list(DEFAULT_F3_SENSOR_SIZE),
+    }
+    extractor = build_extractor(extractor_config, device)
+    extractor.keep_features_on_device = True
+    feature_cache = FeatureCache(extractor, data_root, Path(args.cache_dir), enabled=False)
+    feature_cache.window_batch_size = 1
+    with torch.no_grad():
+        first_features, _ = feature_cache.get(train_examples[0][0])
+    feature_dim = int(first_features.shape[-1])
+    del first_features
+    adapter_config = {
+        "feature_dim": feature_dim, "lm_hidden_size": args.lm_hidden_size,
+        "max_windows": args.max_windows, "pool_size": 24,
+        "adapter_hidden_size": args.adapter_hidden_size,
+        "attention_heads": args.attention_heads,
+        "transformer_layers": args.transformer_layers,
+        "adapter_variant": "resampler", "resampler_queries": args.resampler_queries,
+        "resampler_architecture": "spatial_downsample",
+        "resampler_classifier_input": "latent", "resampler_cls_token": True,
+        "event_class_names": synsets,
+    }
+    adapter = build_adapter({**extractor_config, **adapter_config}).to(device)
+    if world_size > 1:
+        for parameter in adapter.parameters():
+            dist.broadcast(parameter.data, src=0)
+    optimizer = torch.optim.AdamW([
+        {"params": list(adapter.parameters()), "lr": args.learning_rate},
+    ])
+    trainable_parameters = list(adapter.parameters())
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model_config = {
+        **extractor_config, **adapter_config, "lm_model": DEFAULT_LM_MODEL,
+        "training_stage": "semantic-adaptation", "mode": "autoregressive",
+        "seed": args.seed, "epochs": args.epochs,
+        "train_limit": args.train_limit, "validation_limit": args.validation_limit,
+        "validation_fraction": args.validation_fraction,
+        "validation_data_root": args.validation_data_root,
+        "micro_batch_size": args.micro_batch_size,
+        "gradient_accumulation_steps": args.gradient_accumulation_steps,
+        "learning_rate": args.learning_rate, "f3_learning_rate": args.f3_learning_rate,
+        "freeze_f3_epochs": args.freeze_f3_epochs, "max_grad_norm": args.max_grad_norm,
+        "f3_compile": args.f3_compile, "f3_window_batch_size": args.f3_window_batch_size,
+        "data_workers": args.data_workers, "finetune_f3": True,
+        "f3_finetuned": True, "f3_adapted": False, "f3_checkpoint": None,
+        "grounding_loss_weight": 0.0, "event_class_loss_weight": 1.0,
+        "class_vocabulary_source": str(Path(args.imagenet_synsets)),
+        "class_name_mapping_source": str(Path(args.imagenet_synset_names)),
+        "class_vocabulary_sha256": hashlib.sha256(
+            Path(args.imagenet_synsets).read_bytes()
+        ).hexdigest(),
+        "class_name_mapping_sha256": hashlib.sha256(
+            Path(args.imagenet_synset_names).read_bytes()
+        ).hexdigest(),
+        "test_sha256": hashlib.sha256(test_file.read_bytes()).hexdigest(),
+        "split_train_ids_sha256": hashlib.sha256(
+            json.dumps([example.id for example in train_rows]).encode()
+        ).hexdigest(),
+        "split_validation_ids_sha256": hashlib.sha256(
+            json.dumps([example.id for example in validation_rows]).encode()
+        ).hexdigest(),
+        "train_ids_sha256": hashlib.sha256(
+            json.dumps([example.id for example, _ in train_examples]).encode()
+        ).hexdigest(),
+        "validation_ids_sha256": hashlib.sha256(
+            json.dumps([example.id for example, _ in validation_examples]).encode()
+        ).hexdigest(),
+        "world_size": world_size,
+    }
+    if rank == 0:
+        for phase, rows, data_root_for_rows in (
+            ("train", train_examples, data_root),
+            ("validation", validation_examples, validation_root),
+        ):
+            manifest = output_dir / f"classification_{phase}.jsonl"
+            with manifest.open("w", encoding="utf-8") as handle:
+                for example, label in rows:
+                    synset = synsets[label]
+                    handle.write(json.dumps({
+                        "event_data": example.event_data, "synset": synset, "label": label,
+                        "class_name": class_names[synset],
+                    }, ensure_ascii=False) + "\n")
+        (output_dir / "event_class_names.json").write_text(
+            json.dumps(class_names, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
+        )
+        print(
+            f"Semantic adaptation: {len(train_examples)} unique labeled training streams, "
+            f"{len(validation_examples)} unique labeled validation streams, "
+            f"{len({label for _, label in train_examples})} training classes, "
+            f"{missing_count} missing annotation rows.",
+            flush=True,
+        )
+
+    metrics_path, progress_path = output_dir / "train_metrics.jsonl", output_dir / "progress.jsonl"
+    best_accuracy, best_loss = -1.0, float("inf")
+    metrics_context = metrics_path.open("w", encoding="utf-8") if rank == 0 else nullcontext(None)
+    progress_context = progress_path.open("w", encoding="utf-8") if rank == 0 else nullcontext(None)
+    with metrics_context as metrics_handle, progress_context as progress_handle, ExitStack() as prefetch_context:
+        for epoch in range(1, args.epochs + 1):
+            if world_size > 1:
+                dist.barrier()
+            if epoch == args.freeze_f3_epochs + 1:
+                extractor.enable_training()
+                f3_parameters = [parameter for parameter in extractor.model.parameters()
+                                 if parameter.requires_grad]
+                if world_size > 1:
+                    for parameter in f3_parameters:
+                        dist.broadcast(parameter.data, src=0)
+                optimizer.add_param_group({"params": f3_parameters, "lr": args.f3_learning_rate})
+                trainable_parameters.extend(f3_parameters)
+                feature_cache.window_batch_size = args.f3_window_batch_size
+                if rank == 0:
+                    print(f"Epoch {epoch}: F3 unfrozen; semantic adaptation continues.", flush=True)
+
+            epoch_started = time.perf_counter()
+            adapter.train()
+            shuffled = list(train_examples)
+            random.Random(args.seed + epoch).shuffle(shuffled)
+            train_losses: list[float] = []
+            train_correct = train_top5 = 0
+            prefetch = getattr(feature_cache, "prefetch", None)
+            if prefetch is not None:
+                local_examples = (
+                    example
+                    for start in range(0, len(shuffled), args.gradient_accumulation_steps)
+                    for example, _ in shuffled[start:start + args.gradient_accumulation_steps][rank::world_size]
+                )
+                prefetch_context.enter_context(prefetch(local_examples, args.data_workers))
+            for group_start in range(0, len(shuffled), args.gradient_accumulation_steps):
+                group = shuffled[group_start:group_start + args.gradient_accumulation_steps]
+                optimizer.zero_grad(set_to_none=True)
+                local_group = group[rank::world_size]
+                for start in range(0, len(local_group), args.micro_batch_size):
+                    batch = local_group[start:start + args.micro_batch_size]
+                    loss, logits, targets = _semantic_batch(batch, feature_cache, adapter, device)
+                    (loss * (len(batch) / len(group))).backward()
+                    train_losses.extend([float(loss.detach().item())] * len(batch))
+                    top = logits.topk(5, dim=1).indices
+                    train_correct += int((logits.argmax(dim=1) == targets).sum().item())
+                    train_top5 += int((top == targets[:, None]).any(dim=1).sum().item())
+                if world_size > 1:
+                    gradients = []
+                    for parameter in trainable_parameters:
+                        if parameter.grad is None:
+                            parameter.grad = torch.zeros_like(parameter)
+                        gradients.append(parameter.grad)
+                    flattened = torch.cat([gradient.reshape(-1) for gradient in gradients])
+                    dist.all_reduce(flattened, op=dist.ReduceOp.SUM)
+                    offset = 0
+                    for gradient in gradients:
+                        size = gradient.numel()
+                        gradient.copy_(flattened[offset:offset + size].view_as(gradient))
+                        offset += size
+                torch.nn.utils.clip_grad_norm_(trainable_parameters, args.max_grad_norm)
+                optimizer.step()
+                completed = group_start + len(group)
+                step = group_start // args.gradient_accumulation_steps + 1
+                if step == 1 or step % args.log_every == 0 or completed == len(shuffled):
+                    _log_progress(
+                        progress_handle, rank, world_size, device, epoch, "train",
+                        completed, len(shuffled), train_losses, epoch_started,
+                    )
+            prefetch_context.close()
+            train_loss_sum, train_count, train_correct, train_top5 = _semantic_totals(
+                (sum(train_losses), len(train_losses), train_correct, train_top5), device, world_size,
+            )
+
+            adapter.eval()
+            validation_losses: list[float] = []
+            validation_correct = validation_top5 = 0
+            validation_started = time.perf_counter()
+            group_size = args.micro_batch_size * world_size
+            if prefetch is not None:
+                prefetch_context.enter_context(prefetch(
+                    (example for example, _ in validation_examples[rank::world_size]),
+                    args.data_workers,
+                ))
+            with torch.no_grad():
+                for start in range(0, len(validation_examples), group_size):
+                    group = validation_examples[start:start + group_size]
+                    batch = group[rank::world_size]
+                    if batch:
+                        loss, logits, targets = _semantic_batch(batch, feature_cache, adapter, device)
+                        validation_losses.extend([float(loss.item())] * len(batch))
+                        validation_correct += int((logits.argmax(dim=1) == targets).sum().item())
+                        validation_top5 += int(
+                            (logits.topk(5, dim=1).indices == targets[:, None]).any(dim=1).sum().item()
+                        )
+                    completed = start + len(group)
+                    step = start // group_size + 1
+                    if step == 1 or step % args.log_every == 0 or completed == len(validation_examples):
+                        _log_progress(
+                            progress_handle, rank, world_size, device, epoch, "validation",
+                            completed, len(validation_examples), validation_losses, validation_started,
+                        )
+            prefetch_context.close()
+            val_loss_sum, val_count, val_correct, val_top5 = _semantic_totals(
+                (sum(validation_losses), len(validation_losses), validation_correct, validation_top5),
+                device, world_size,
+            )
+            record = {
+                "epoch": epoch, "training_phase": (
+                    "semantic-joint" if epoch > args.freeze_f3_epochs else "semantic-frozen-f3"
+                ),
+                "train_loss": train_loss_sum / train_count,
+                "train_top1_accuracy": train_correct / train_count,
+                "train_top5_accuracy": train_top5 / train_count,
+                "validation_loss": val_loss_sum / val_count,
+                "validation_top1_accuracy": val_correct / val_count,
+                "validation_top5_accuracy": val_top5 / val_count,
+                "train_examples": train_count, "validation_examples": val_count,
+                "elapsed_seconds": time.perf_counter() - epoch_started,
+            }
+            if rank == 0:
+                assert metrics_handle is not None
+                metrics_handle.write(json.dumps(record) + "\n")
+                metrics_handle.flush()
+                print(
+                    f"epoch={epoch} semantic_train_top1={record['train_top1_accuracy']:.4f} "
+                    f"validation_top1={record['validation_top1_accuracy']:.4f} "
+                    f"validation_top5={record['validation_top5_accuracy']:.4f} "
+                    f"validation_loss={record['validation_loss']:.4f}",
+                    flush=True,
+                )
+            is_best = (
+                record["validation_top1_accuracy"] > best_accuracy
+                or (record["validation_top1_accuracy"] == best_accuracy
+                    and record["validation_loss"] < best_loss)
+            )
+            if is_best and rank == 0:
+                best_accuracy = record["validation_top1_accuracy"]
+                best_loss = record["validation_loss"]
+                _save_checkpoint(
+                    output_dir, adapter,
+                    {**model_config, "training_phase": record["training_phase"],
+                     "validation_top1_accuracy": best_accuracy,
+                     "validation_top5_accuracy": record["validation_top5_accuracy"],
+                     "best_checkpoint_metric": "validation_top1_accuracy"},
+                    epoch, best_loss, extractor.model,
+                )
+            if world_size > 1:
+                dist.barrier()
+    if rank == 0:
+        print(f"Saved best semantic checkpoint to {output_dir}", flush=True)
 
 
 def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -> None:
@@ -430,10 +809,25 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         source_config = json.loads(
             (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
         )
+        for key, rows in (
+            ("split_train_ids_sha256", train_examples),
+            ("split_validation_ids_sha256", validation_examples),
+        ):
+            expected = source_config.get(key)
+            if expected is not None:
+                current = hashlib.sha256(
+                    json.dumps([example.id for example in rows]).encode()
+                ).hexdigest()
+                if current != expected:
+                    raise ValueError(f"Initial checkpoint {key} does not match the requested split")
     if args.max_windows is None:
         args.max_windows = (
             source_config["max_windows"] if args.init_checkpoint
             else 3 if args.backend == "f3" else 5
+        )
+    if args.resampler_cls_token is None:
+        args.resampler_cls_token = (
+            source_config.get("resampler_cls_token", False) if args.init_checkpoint else True
         )
     if args.max_windows <= 0:
         raise ValueError("max-windows must be positive")
@@ -556,7 +950,10 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     feature_dim = int(first_features.shape[-1])
     del first_features
     if args.event_class_loss_weight:
-        event_class_names = sorted({event_class_id(example.event_data) for example in train_examples} - {""})
+        event_class_names = (
+            source_config["event_class_names"] if source_config.get("event_class_names")
+            else sorted({event_class_id(example.event_data) for example in train_examples} - {""})
+        )
     elif args.init_checkpoint:
         event_class_names = source_config.get("event_class_names", [])
     else:
@@ -583,6 +980,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             source_config.get("resampler_classifier_input", "projected")
             if source_config.get("event_class_names") else "latent"
         ),
+        "resampler_cls_token": args.resampler_cls_token,
         "event_class_names": event_class_names,
     }
     adapter = build_adapter({**extractor_config, **adapter_config}).to(device)

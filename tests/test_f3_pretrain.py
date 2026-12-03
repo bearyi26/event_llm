@@ -189,6 +189,26 @@ def test_f3_prefetch_propagates_loader_errors_and_cleans_up(tmp_path):
     assert cache._pending is None
 
 
+def test_trainable_f3_keeps_gradient_features_in_float32(tmp_path):
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.trainable = True
+    extractor.device = torch.device("cpu")
+    extractor.max_windows = 1
+    extractor.polarity_features = False
+    extractor.scale = torch.nn.Parameter(torch.tensor(1.0))
+    extractor._window_features = lambda points, counts, region: (
+        extractor.scale.expand(2, 2, 1), region,
+    )
+    prepared = [(0, np.zeros((1, 4), dtype=np.float32), None)]
+    features, mask = extractor.extract_prepared(prepared)
+    assert features.dtype == torch.float32 and mask.tolist() == [True]
+    (features.sum() * 1e-8).backward()
+    assert extractor.scale.grad.item() == pytest.approx(4e-8, rel=0.01)
+    with torch.no_grad():
+        validation_features, _ = extractor.extract_prepared(prepared)
+    assert validation_features.dtype == torch.float16
+
+
 def test_compiled_window_batch_can_import_hub_encoder(tmp_path, monkeypatch):
     import importlib.util
     import sys

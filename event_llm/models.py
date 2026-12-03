@@ -253,6 +253,11 @@ class F3FeatureExtractor:
     def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
         return self.extract_prepared(self._prepare_windows(event_file))
 
+    def _feature_storage_dtype(self) -> torch.dtype:
+        if getattr(self, "trainable", False) and torch.is_grad_enabled():
+            return torch.float32
+        return torch.float16
+
     def extract_prepared(self, windows: PreparedWindows) -> tuple[torch.Tensor, torch.Tensor]:
         feature_rows: list[torch.Tensor | None] = [None] * self.max_windows
         feature_dim: int | None = None
@@ -276,7 +281,8 @@ class F3FeatureExtractor:
                     field, bounds = self._window_features(points, event_counts, region)
                 field = self._add_polarity(field, points_array, bounds)
                 feature_dim = field.shape[-1]
-                feature_rows[index] = field.to(torch.float16) if keep_device else field.cpu().to(torch.float16)
+                dtype = self._feature_storage_dtype()
+                feature_rows[index] = field.to(dtype) if keep_device else field.cpu().to(dtype)
 
         if feature_dim is None:
             raise RuntimeError("No non-empty prepared event windows")
@@ -363,7 +369,8 @@ class F3FeatureExtractor:
                     fields, bounds = self._window_features_batch(points, counts, regions)
                 for i, (example, index, points_array, _) in enumerate(group):
                     result = self._add_polarity(fields[i], points_array, bounds[i])
-                    rows[example][index] = result.to(torch.float16) if keep_device else result.cpu().to(torch.float16)
+                    dtype = self._feature_storage_dtype()
+                    rows[example][index] = result.to(dtype) if keep_device else result.cpu().to(dtype)
         results = []
         for sample in rows:
             valid = next(row for row in sample if row is not None)
@@ -611,6 +618,7 @@ class ResamplerEventAdapter(nn.Module):
         num_event_classes: int = 0,
         architecture: str = "conv_mlp",
         classifier_input: str = "latent",
+        cls_token: bool = False,
         input_size: tuple[int, int] | None = None,
         gradient_checkpointing: bool = False,
     ) -> None:
@@ -630,6 +638,7 @@ class ResamplerEventAdapter(nn.Module):
         self.num_queries = num_queries
         self.architecture = architecture
         self.classifier_input = classifier_input
+        self.cls_token = cls_token
         self.gradient_checkpointing = gradient_checkpointing
         if architecture == "spatial_downsample":
             if input_size != (640, 480):
@@ -660,8 +669,13 @@ class ResamplerEventAdapter(nn.Module):
         )
         self.window_embedding = nn.Embedding(max_windows, adapter_hidden_size)
         self.queries = nn.Parameter(torch.empty(1, num_queries, adapter_hidden_size))
+        self.cls_query = (
+            nn.Parameter(torch.empty(1, 1, adapter_hidden_size)) if cls_token else None
+        )
         nn.init.trunc_normal_(self.spatial_embedding, std=0.02)
         nn.init.trunc_normal_(self.queries, std=0.02)
+        if self.cls_query is not None:
+            nn.init.trunc_normal_(self.cls_query, std=0.02)
         self.query_norm = nn.LayerNorm(adapter_hidden_size)
         self.context_norm = nn.LayerNorm(adapter_hidden_size)
         self.cross_attention = nn.MultiheadAttention(
@@ -687,11 +701,12 @@ class ResamplerEventAdapter(nn.Module):
                 nn.GELU(),
                 nn.Linear(adapter_hidden_size, lm_hidden_size),
             )
+        self.classifier_norm = nn.LayerNorm(adapter_hidden_size) if cls_token and num_event_classes else None
+        classifier_dim = (
+            adapter_hidden_size if cls_token or classifier_input == "latent" else lm_hidden_size
+        )
         self.event_classifier = (
-            nn.Linear(
-                adapter_hidden_size if classifier_input == "latent" else lm_hidden_size,
-                num_event_classes,
-            ) if num_event_classes else None
+            nn.Linear(classifier_dim, num_event_classes) if num_event_classes else None
         )
 
     def _encode(
@@ -723,6 +738,8 @@ class ResamplerEventAdapter(nn.Module):
         safe_mask = token_mask.clone()
         safe_mask[:, 0] |= ~valid
         queries = self.queries.expand(batch, -1, -1)
+        if self.cls_query is not None:
+            queries = torch.cat((self.cls_query.expand(batch, -1, -1), queries), dim=1)
         attended, _ = self.cross_attention(
             self.query_norm(queries), tokens, tokens, key_padding_mask=~safe_mask, need_weights=False,
         )
@@ -734,7 +751,8 @@ class ResamplerEventAdapter(nn.Module):
         self, features: torch.Tensor, window_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         latent, output_mask = self._encode(features, window_mask)
-        output = self.output_projection(latent).masked_fill(~output_mask.unsqueeze(-1), 0)
+        language_latent = latent[:, 1:] if self.cls_token else latent
+        output = self.output_projection(language_latent).masked_fill(~output_mask.unsqueeze(-1), 0)
         return output, output_mask
 
     def forward_with_classification(
@@ -743,14 +761,21 @@ class ResamplerEventAdapter(nn.Module):
         if self.event_classifier is None:
             raise ValueError("This adapter has no event classifier")
         latent, output_mask = self._encode(features, window_mask)
-        output = self.output_projection(latent).masked_fill(~output_mask.unsqueeze(-1), 0)
-        classifier_features = latent if self.classifier_input == "latent" else output
-        logits = _classify_event_embeddings(self.event_classifier, classifier_features, output_mask)
+        language_latent = latent[:, 1:] if self.cls_token else latent
+        output = self.output_projection(language_latent).masked_fill(~output_mask.unsqueeze(-1), 0)
+        if self.cls_token:
+            logits = self.event_classifier(self.classifier_norm(latent[:, 0]))
+        else:
+            classifier_features = latent if self.classifier_input == "latent" else output
+            logits = _classify_event_embeddings(self.event_classifier, classifier_features, output_mask)
         return output, output_mask, logits
 
     def classify(self, features: torch.Tensor, window_mask: torch.Tensor) -> torch.Tensor:
         if self.event_classifier is None:
             raise ValueError("This adapter has no event classifier")
+        if self.cls_token:
+            latent, _ = self._encode(features, window_mask)
+            return self.event_classifier(self.classifier_norm(latent[:, 0]))
         if self.classifier_input == "latent":
             embeddings, mask = self._encode(features, window_mask)
         else:

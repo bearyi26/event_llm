@@ -12,6 +12,8 @@ from event_llm.data import (
     Example,
     export_review_candidates,
     import_reviewed_csv,
+    load_imagenet_synsets,
+    load_imagenet_synset_names,
     load_event_stream,
     load_eventgpt_examples,
     make_event_windows,
@@ -19,6 +21,26 @@ from event_llm.data import (
     resolve_event_path,
     select_train_validation_examples,
 )
+
+
+def test_imagenet_synset_mapping_uses_official_order_and_names(tmp_path):
+    synsets = [f"n{index:08d}" for index in range(1000)]
+    synset_path = tmp_path / "imagenet_synsets.txt"
+    synset_path.write_text("\n".join(synsets) + "\n")
+    names_path = tmp_path / "imagenet_synset_to_lemma.txt"
+    names_path.write_text("\n".join(f"{synset}\tclass {index}" for index, synset in enumerate(synsets)))
+    loaded = load_imagenet_synsets(synset_path)
+    names = load_imagenet_synset_names(names_path, loaded)
+    assert loaded == synsets
+    assert names[synsets[207]] == "class 207"
+
+
+@pytest.mark.parametrize("synsets", [["n00000001"] * 1000, ["invalid"] * 1000])
+def test_imagenet_synset_mapping_rejects_bad_vocabulary(tmp_path, synsets):
+    path = tmp_path / "imagenet_synsets.txt"
+    path.write_text("\n".join(synsets))
+    with pytest.raises(ValueError, match="ImageNet synsets"):
+        load_imagenet_synsets(path)
 
 
 def _write_event_file(path: Path, offset: int = 0) -> None:

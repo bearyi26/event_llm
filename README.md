@@ -205,19 +205,64 @@ It is not guaranteed to improve throughput on every GPU or workload.
 F3 features remain uncached, and numerical results may differ slightly due to
 floating-point accumulation order.
 
-For two-stage training, pass for example
-`--finetune-f3 --epochs 20 --freeze-f3-epochs 5`. Epochs 1–5 train only the
-adapter; epochs 6–20 jointly train the adapter and F3. Stage two starts from
-the **last** stage-one weights, preserving the adapter optimizer state; the F3
-optimizer group is added at the transition. The learning rates remain those
-specified by `--learning-rate` and `--f3-learning-rate`.
+The semantic-adaptation pipeline first trains a CLS classifier without loading
+Nemotron, then starts instruction training from the best semantic checkpoint.
+Each stage has its own best checkpoint and optimizer; stage two loads stage-one
+F3 and resampler weights but starts a fresh optimizer.
 
-The best checkpoint is selected by validation loss across **both** stages, so
-it may come from the frozen stage. `config.json` records its `training_phase`;
-`train_metrics.jsonl` records the phase of each epoch. Frozen-stage checkpoints
-only save F3 weights if an already fine-tuned/adapted encoder was loaded. The
-F3 window-batch option takes effect at the transition, not during the frozen
-stage. Full-resolution features are not cached in either stage.
+Download the official ImageNet class order and names once:
+
+```bash
+curl -L https://raw.githubusercontent.com/huggingface/pytorch-image-models/main/timm/data/_info/imagenet_synsets.txt \
+  -o /workspace/datasets/imagenet_synsets.txt
+curl -L https://raw.githubusercontent.com/huggingface/pytorch-image-models/main/timm/data/_info/imagenet_synset_to_lemma.txt \
+  -o /workspace/datasets/imagenet_synset_to_lemma.txt
+```
+
+Stage one selects unique ImageNet-labeled event streams from the existing
+EventGPT annotations, using the existing event-file train/validation split.
+Fixed validation and reviewed test event files are excluded. Paths without a
+valid ImageNet synset directory are ignored. It writes the exact train and
+validation manifests, uses the official 1,000-class index order, freezes F3 for
+the first three epochs, then trains F3 and the resampler. Validation top-1
+accuracy selects the checkpoint:
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m event_llm.cli semantic-adapt \
+  --distributed --data-root /workspace/datasets \
+  --annotations /workspace/datasets/EventGPT_Instruction_Subset.json \
+  --test-jsonl data/test.jsonl \
+  --imagenet-synsets /workspace/datasets/imagenet_synsets.txt \
+  --imagenet-synset-names /workspace/datasets/imagenet_synset_to_lemma.txt \
+  --train-limit 50000 --validation-limit 1000 \
+  --epochs 15 --freeze-f3-epochs 3 \
+  --learning-rate 1e-4 --f3-learning-rate 1e-5 \
+  --micro-batch-size 4 --gradient-accumulation-steps 32 \
+  --output-dir runs/f3_semantic_stage1
+```
+
+Stage two loads both stage-one F3 and adapter weights. It freezes F3 for its
+first three epochs, then jointly tunes F3 and the adapter. The shared CLS
+classifier remains active as an auxiliary loss, and the language branch uses
+the 128 non-CLS tokens:
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m event_llm.cli train \
+  --distributed --data-root /workspace/datasets \
+  --annotations /workspace/datasets/EventGPT_Instruction_Subset.json \
+  --test-jsonl data/test.jsonl --train-limit 50000 --validation-limit 1000 \
+  --epochs 15 --init-checkpoint runs/f3_semantic_stage1 \
+  --finetune-f3 --freeze-f3-epochs 3 --f3-learning-rate 1e-6 \
+  --micro-batch-size 2 --gradient-accumulation-steps 32 \
+  --grounding-loss-weight 0.2 --event-class-loss-weight 0.5 \
+  --output-dir runs/f3_instruction_stage2
+```
+
+Use the same annotations, data root, fixed test set, split limits, and seed in
+both commands so the stage-one validation data and stage-two split remain
+aligned. The stage-one checkpoint records the official class order and can be
+evaluated for top-1/top-5 validation accuracy from `train_metrics.jsonl`.
+Full-resolution features are not cached while F3 is fine-tuned.
 
 ### Adapt F3 before freezing it
 
@@ -356,13 +401,17 @@ kernel 3/stride 2 to **80×60×256**, then kernel 3/stride 2 to
 **40×30×512** (with the default hidden size). There is no fixed F3 pooling.
 The 1,200 spatial tokens per window receive learned spatial and window
 embeddings. Fresh F3 training defaults to three 20 ms windows (up to 60 ms),
-giving at most 3,600 tokens cross-attended by 128 learned queries; empty
-windows are masked. Longer clips raise an error instead of being truncated;
+giving at most 3,600 spatial tokens cross-attended by 129 learned queries in
+the revised architecture: one dedicated CLS query plus 128 language queries;
+empty windows are masked. Longer clips raise an error instead of being truncated;
 use `--max-windows` to choose another limit. Warm-started adapters default to
-their checkpoint's window count. Two Transformer layers and an
-MLP produce 128 tokens for Nemotron. `--resampler-queries` changes the query
-count. Do not pass `--pool-size` or `--resampler-architecture conv_mlp` for
-F3 training; this architecture is named `spatial_downsample`.
+their checkpoint's window count. A shared two-layer Transformer encoder lets
+all 129 queries interact. The CLS output is LayerNorm+Linear classified; only
+the 128 language outputs pass through the language projection to Nemotron.
+Fresh F3 training enables the CLS query by default; `--no-resampler-cls-token`
+opts out. `--resampler-queries` changes the number of language queries. Do not
+pass `--pool-size` or `--resampler-architecture conv_mlp` for F3 training; this
+architecture is named `spatial_downsample`.
 
 The full fields and larger attention context increase memory and computation.
 Start with a small micro-batch and test GPU capacity. The adapter is trained;
@@ -395,16 +444,17 @@ Autoregressive F3 training also defaults to an auxiliary event-class loss:
 --event-class-loss-weight 0.1
 ```
 
-`0.1` is an experimental starting point, not an established optimum; pass
+`0.1` remains the default for ordinary fresh instruction training; pass
 `--event-class-loss-weight 0` to disable it. Other backends and diffusion
 mode default to `0`. Training derives weak synset labels from matching
 `n########/n########_...` event paths, ignores unlabeled rows, and learns the
 classifier and shared resampler using cross-entropy alongside language loss.
-For fresh resamplers, the classifier mean-pools the compressed Transformer
-tokens before the language projector. Thus its gradients train the spatial
-encoder and resampler but not the language projector. Classification and
-language loss share one resampler pass and its dropout realization; there is
-no additional language-model forward pass.
+Fresh resamplers use the dedicated CLS token. Its classifier gradients flow
+through the shared cross-attention and Transformer, including the 128 language
+tokens, without training the language projection. Classification and language
+loss share one resampler pass and its dropout realization; there is no
+additional language-model forward pass. Old checkpoints without a CLS-token
+configuration keep their original mean-pooled classifier behavior.
 Labels are assumed to describe the recording and should be verified before use;
 class supervision does not establish that generated answers are grounded.
 The checkpoint stores the training class vocabulary. A resampler checkpoint
@@ -412,8 +462,8 @@ without a classifier can be warm-started using `--init-checkpoint`; the new head
 starts randomly initialized. Use a new output directory. With a saved classifier,
 `validate_grounding` reports top-1 and top-5 accuracy only for validation rows
 whose path-derived classes occur in that training vocabulary.
-Existing checkpoints with classifiers retain their original post-projection
-classifier and cannot be warm-started into the pre-projection classifier.
+Existing checkpoints without a CLS token retain their saved architecture;
+they cannot be warm-started into a CLS-token architecture.
 
 For one data-parallel training run on both GPUs, use:
 

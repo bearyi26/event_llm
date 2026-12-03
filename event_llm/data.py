@@ -47,6 +47,28 @@ def event_class_id(event_data: str) -> str:
     return parts[0]
 
 
+def load_imagenet_synsets(path: Path) -> list[str]:
+    synsets = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(synsets) != 1000 or len(set(synsets)) != 1000:
+        raise ValueError(f"Expected exactly 1000 unique ImageNet synsets in {path}")
+    if any(not re.fullmatch(r"n\d{8}", synset) for synset in synsets):
+        raise ValueError(f"Invalid ImageNet synset in {path}")
+    return synsets
+
+
+def load_imagenet_synset_names(path: Path, synsets: list[str]) -> dict[str, str]:
+    names: dict[str, str] = {}
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        parts = line.split(maxsplit=1)
+        if len(parts) != 2 or parts[0] in names:
+            raise ValueError(f"Invalid or duplicate synset name at line {line_number} of {path}")
+        names[parts[0]] = parts[1]
+    missing = set(synsets) - names.keys()
+    if missing:
+        raise ValueError(f"ImageNet name mapping is missing {len(missing)} synsets")
+    return {synset: names[synset] for synset in synsets}
+
+
 def _clean_question(value: str) -> str:
     return value.replace("<event>", "", 1).strip()
 

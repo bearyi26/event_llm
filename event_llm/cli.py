@@ -203,6 +203,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--resampler-architecture", choices=("legacy", "conv_mlp", "spatial_downsample"), default=None,
         help="F3 resampler architecture (new runs require spatial_downsample)",
     )
+    train.add_argument(
+        "--resampler-cls-token", action=argparse.BooleanOptionalAction, default=None,
+        help="Add a dedicated shared CLS query for classification (default on fresh F3 runs)",
+    )
     train.add_argument("--init-checkpoint", default=None, help="Initialize adapter weights from a checkpoint")
     train.add_argument(
         "--resize-spatial-embeddings", action="store_true",
@@ -221,6 +225,48 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--no-feature-cache", action="store_true")
     train.add_argument("--output-dir", default=None)
     train.set_defaults(handler=None)
+
+    semantic = commands.add_parser(
+        "semantic-adapt", help="Train the F3 resampler and CLS classifier without Nemotron",
+    )
+    _add_dataset_arguments(semantic)
+    semantic.add_argument("--test-jsonl", default="data/test.jsonl")
+    semantic.add_argument("--test-count", type=int, default=100)
+    semantic.add_argument("--train-limit", type=int, default=50_000)
+    semantic.add_argument("--validation-limit", type=int, default=1_000)
+    semantic.add_argument("--validation-fraction", type=float, default=0.05)
+    semantic.add_argument("--validation-data-root", default=None)
+    semantic.add_argument("--imagenet-synsets", default="datasets/imagenet_synsets.txt")
+    semantic.add_argument(
+        "--imagenet-synset-names", default="datasets/imagenet_synset_to_lemma.txt",
+    )
+    semantic.add_argument("--epochs", type=int, default=15)
+    semantic.add_argument("--micro-batch-size", type=int, default=4)
+    semantic.add_argument("--gradient-accumulation-steps", type=int, default=32)
+    semantic.add_argument("--learning-rate", type=float, default=1e-4)
+    semantic.add_argument("--f3-learning-rate", type=float, default=1e-5)
+    semantic.add_argument("--freeze-f3-epochs", type=int, default=3)
+    semantic.add_argument("--max-grad-norm", type=float, default=1.0)
+    semantic.add_argument("--log-every", type=int, default=25)
+    semantic.add_argument("--seed", type=int, default=42)
+    semantic.add_argument("--device", default=None)
+    semantic.add_argument(
+        "--distributed", action="store_true",
+        help="Use torchrun data parallelism across all assigned GPUs",
+    )
+    semantic.add_argument("--f3-compile", action=argparse.BooleanOptionalAction, default=True)
+    semantic.add_argument("--f3-window-batch-size", type=int, default=1)
+    semantic.add_argument("--data-workers", type=int, default=2)
+    semantic.add_argument("--max-windows", type=int, default=3)
+    semantic.add_argument("--window-ms", type=int, default=20)
+    semantic.add_argument("--resampler-queries", type=int, default=128)
+    semantic.add_argument("--adapter-hidden-size", type=int, default=512)
+    semantic.add_argument("--attention-heads", type=int, default=8)
+    semantic.add_argument("--transformer-layers", type=int, default=2)
+    semantic.add_argument("--lm-hidden-size", type=int, default=3072,
+                          help="Nemotron hidden dimension; no language model is loaded")
+    semantic.add_argument("--output-dir", required=True)
+    semantic.set_defaults(handler=None)
 
     pretrain = commands.add_parser("pretrain-f3", help="Adapt F3 with future events or train a frozen-feature probe")
     _add_dataset_arguments(pretrain)
@@ -282,6 +328,11 @@ def main() -> None:
         from event_llm.train import run_training
 
         run_training(args)
+        return
+    if args.command == "semantic-adapt":
+        from event_llm.train import run_semantic_adaptation
+
+        run_semantic_adaptation(args)
         return
     if args.command == "pretrain-f3":
         from event_llm.f3_pretrain import run_pretraining

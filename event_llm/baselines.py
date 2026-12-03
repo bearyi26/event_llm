@@ -226,6 +226,7 @@ def build_adapter(config: dict[str, Any]) -> nn.Module:
                 num_event_classes=len(config.get("event_class_names", [])),
                 architecture=config.get("resampler_architecture", "legacy"),
                 classifier_input=config.get("resampler_classifier_input", "projected"),
+                cls_token=config.get("resampler_cls_token", False),
                 input_size=tuple(config["f3_input_size"]) if config.get("f3_input_size") else None,
                 gradient_checkpointing=config.get("gradient_checkpointing", False),
             )

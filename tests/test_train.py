@@ -267,6 +267,106 @@ def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monke
     adapter.load_state_dict(torch.load(output / "adapter.pt", weights_only=True), strict=True)
 
 
+def test_semantic_adaptation_deduplicates_and_selects_by_validation_accuracy(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    synsets = [f"n{index:08d}" for index in range(1000)]
+    synset_path, names_path = tmp_path / "synsets.txt", tmp_path / "names.txt"
+    synset_path.write_text("\n".join(synsets) + "\n")
+    names_path.write_text("\n".join(f"{synset}\tclass {index}" for index, synset in enumerate(synsets)))
+    train_rows = [
+        Example("0", f"{synsets[0]}/{synsets[0]}_a.npy", "q", "a"),
+        Example("0-duplicate", f"{synsets[0]}/{synsets[0]}_a.npy", "q2", "a2"),
+        Example("1", f"{synsets[1]}/{synsets[1]}_b.npy", "q", "b"),
+        Example("unlabeled", "driving/clip.npy", "q", "scene"),
+    ]
+    validation_rows = [
+        Example("val-0", f"{synsets[0]}/{synsets[0]}_v.npy", "q", "a"),
+        Example("val-1", f"{synsets[1]}/{synsets[1]}_v.npy", "q", "b"),
+    ]
+    monkeypatch.setattr(train, "load_eventgpt_examples", lambda _: train_rows + validation_rows)
+    monkeypatch.setattr(train, "read_reviewed_examples", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        train, "select_train_validation_examples",
+        lambda *args, **kwargs: (train_rows, validation_rows, 0),
+    )
+
+    class Extractor:
+        def __init__(self):
+            self.model = torch.nn.Linear(1, 1)
+
+        def enable_training(self):
+            self.model.requires_grad_(True)
+
+    extractor = Extractor()
+    monkeypatch.setattr(train, "build_extractor", lambda *args: extractor)
+
+    class Cache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        @contextmanager
+        def prefetch(self, examples, workers):
+            yield
+
+        def get(self, example):
+            target = int(event_class_id(example.event_data)[1:])
+            return torch.tensor([float(target)]), torch.tensor([True])
+
+        def get_many(self, examples):
+            return [self.get(example) for example in examples]
+
+    monkeypatch.setattr(train, "FeatureCache", Cache)
+
+    class Classifier(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head = torch.nn.Linear(1, 1000)
+
+        def forward_with_classification(self, features, masks):
+            return features[:, None], masks, self.head(features)
+
+    adapter = Classifier()
+    monkeypatch.setattr(train, "build_adapter", lambda _: adapter)
+    monkeypatch.setattr(
+        train, "NemotronLanguageModel",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Nemotron must not load")),
+    )
+    (tmp_path / "annotations.json").write_text("[]")
+    test_path = tmp_path / "test.jsonl"
+    test_path.write_text("{}\n")
+    args = SimpleNamespace(
+        epochs=2, train_limit=4, validation_limit=2, freeze_f3_epochs=1,
+        micro_batch_size=2, gradient_accumulation_steps=2, log_every=1, max_windows=3,
+        f3_window_batch_size=1, data_workers=1, distributed=False,
+        learning_rate=1e-3, f3_learning_rate=1e-3, max_grad_norm=1.0,
+        resampler_queries=128, attention_heads=8, adapter_hidden_size=512,
+        annotations=str(tmp_path / "annotations.json"), data_root=str(tmp_path),
+        test_jsonl=str(test_path), test_count=1, validation_fraction=0.05, seed=7,
+        validation_data_root=None, imagenet_synsets=str(synset_path),
+        imagenet_synset_names=str(names_path), f3_compile=False, window_ms=20,
+        lm_hidden_size=3072, transformer_layers=2, cache_dir=str(tmp_path / "cache"),
+        output_dir=str(tmp_path / "semantic-output"),
+    )
+
+    train._run_semantic_adaptation(args, torch.device("cpu"), rank=0, world_size=1)
+
+    output = Path(args.output_dir)
+    manifest = [json.loads(line) for line in (output / "classification_train.jsonl").read_text().splitlines()]
+    assert len(manifest) == 2
+    assert [row["label"] for row in manifest] == [0, 1]
+    metrics = [json.loads(line) for line in (output / "train_metrics.jsonl").read_text().splitlines()]
+    assert [row["training_phase"] for row in metrics] == ["semantic-frozen-f3", "semantic-joint"]
+    config = json.loads((output / "config.json").read_text())
+    assert config["best_checkpoint_metric"] == "validation_top1_accuracy"
+    assert config["resampler_cls_token"] is True
+    assert config["event_class_names"] == synsets
+    assert (output / "f3.pt").is_file()
+
+
 def test_joint_training_updates_and_saves_f3(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
@@ -959,6 +1059,29 @@ def test_resampler_warm_start_resizes_spatial_embedding(tmp_path: Path) -> None:
         train._initialize_adapter(target, {**target_config, "resampler_queries": 4}, tmp_path, "same")
     with pytest.raises(ValueError, match="architecture"):
         train._initialize_adapter(target, {**target_config, "resampler_architecture": "legacy"}, tmp_path, "same")
+
+
+def test_cls_token_semantic_checkpoint_warm_starts_stage_two(tmp_path: Path) -> None:
+    config = {
+        "feature_dim": 4, "lm_hidden_size": 12, "max_windows": 2, "pool_size": 2,
+        "adapter_hidden_size": 16, "attention_heads": 4, "transformer_layers": 1,
+        "backend": "f3", "f3_model": "f3", "window_ms": 20,
+        "lm_model": "lm", "mode": "autoregressive", "test_sha256": "same",
+        "adapter_variant": "resampler", "resampler_queries": 3,
+        "resampler_architecture": "legacy", "resampler_cls_token": True,
+        "resampler_classifier_input": "latent",
+        "event_class_names": [f"n{index:08d}" for index in range(1000)],
+    }
+    original = train.build_adapter(config).eval()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(original.state_dict(), tmp_path / "adapter.pt")
+    target = train.build_adapter(config).eval()
+    train._initialize_adapter(target, config, tmp_path, "same")
+    torch.testing.assert_close(target.cls_query, original.cls_query)
+    torch.testing.assert_close(target.event_classifier.weight, original.event_classifier.weight)
+    features = torch.randn(1, 2, 2, 2, 4)
+    mask = torch.tensor([[True, True]])
+    torch.testing.assert_close(target.classify(features, mask), original.classify(features, mask))
 
 
 def test_conv_resampler_warm_start_adds_polarity_channels(tmp_path: Path) -> None:
