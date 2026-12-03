@@ -860,17 +860,15 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         source_config = json.loads(
             (Path(args.init_checkpoint) / "config.json").read_text(encoding="utf-8")
         )
-        for key, rows in (
-            ("split_train_ids_sha256", train_examples),
-            ("split_validation_ids_sha256", validation_examples),
-        ):
-            expected = source_config.get(key)
-            if expected is not None:
-                current = hashlib.sha256(
-                    json.dumps([example.id for example in rows]).encode()
-                ).hexdigest()
-                if current != expected:
-                    raise ValueError(f"Initial checkpoint {key} does not match the requested split")
+        expected = source_config.get("split_validation_ids_sha256")
+        if expected is not None:
+            current = hashlib.sha256(
+                json.dumps([example.id for example in validation_examples]).encode()
+            ).hexdigest()
+            if current != expected:
+                raise ValueError(
+                    "Initial checkpoint split_validation_ids_sha256 does not match the requested split"
+                )
     if args.max_windows is None:
         args.max_windows = (
             source_config["max_windows"] if args.init_checkpoint

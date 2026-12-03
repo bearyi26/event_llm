@@ -264,9 +264,11 @@ all 129 tokens, including CLS:
   --output-dir runs/f3_instruction_stage2
 ```
 
-Use the same annotations, data root, fixed test set, split limits, and seed in
-both commands so the stage-one validation data and stage-two split remain
-aligned. The stage-one checkpoint records the official class order and can be
+Use the same annotations, data root, fixed test set, validation settings, and
+seed in both commands so the validation data remain aligned. The training
+limits may differ: Stage 1 selects unique labeled streams from its selected
+annotation rows, whereas Stage 2 trains on instruction rows. The stage-one
+checkpoint records the official class order and can be
 evaluated for top-1/top-5 validation accuracy from `train_metrics.jsonl`.
 Full-resolution features are not cached while F3 is fine-tuned.
 F3 output features are stored in FP16 in all phases and converted to FP32 by

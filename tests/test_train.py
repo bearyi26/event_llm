@@ -405,6 +405,37 @@ def test_semantic_adaptation_accepts_custom_cache_dir(tmp_path: Path) -> None:
     assert args.cache_dir == str(tmp_path / "cache")
 
 
+@pytest.mark.parametrize("validation_matches", [True, False])
+def test_semantic_warm_start_allows_different_training_rows_but_checks_validation(
+    tmp_path, monkeypatch, validation_matches,
+):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    checkpoint = tmp_path / "semantic"
+    checkpoint.mkdir()
+    validation_ids = ["5", "6", "7"] if validation_matches else ["different"]
+    config = {
+        "max_windows": 3,
+        "f3_model": "640x480x20_patchff_ds1_small",
+        "resampler_architecture": "spatial_downsample",
+        "split_train_ids_sha256": hashlib.sha256(json.dumps(["other"]).encode()).hexdigest(),
+        "split_validation_ids_sha256": hashlib.sha256(json.dumps(validation_ids).encode()).hexdigest(),
+    }
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    loaded = []
+    monkeypatch.setattr(train, "_initialize_adapter", lambda *args: loaded.append(True))
+    args = _args(tmp_path, "instruction")
+    args.init_checkpoint = str(checkpoint)
+    if validation_matches:
+        train.run_training(args)
+        assert loaded == [True]
+    else:
+        with pytest.raises(ValueError, match="split_validation_ids_sha256"):
+            train.run_training(args)
+        assert not loaded
+
+
 def test_instruction_epoch_checkpoints_and_prediction_visualizations(tmp_path, monkeypatch):
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
