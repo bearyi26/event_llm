@@ -1,11 +1,11 @@
 # Predictive Event Features for Event-Language Understanding
 
 This repository implements frozen F3 and Nemotron-Labs-Diffusion 3B with a
-trainable event adapter, autoregressive and masked-token diffusion adaptation,
-and CLIP-style and voxel-CNN comparisons. The CLIP baseline uses EventGPT's
-event-image and spatiotemporal pooling conventions, but defaults to the
-original image-pretrained CLIP weights rather than EventGPT's fine-tuned
-checkpoint; it is therefore not an exact reproduction of EventGPT.
+trainable event adapter, single-stage F3+CLIP instruction training,
+autoregressive and masked-token diffusion adaptation,
+and CLIP-style and voxel-CNN comparisons. The CLIP branch uses event-polarity
+images and original image-pretrained CLIP weights rather than EventGPT's
+fine-tuned checkpoint; it is therefore not an exact reproduction of EventGPT.
 
 ## Requirements
 
@@ -58,8 +58,8 @@ list. Event files are NumPy object arrays containing numeric `x`, `y`, `t`,
 and `p` arrays. The loader creates successive 20 ms windows. New F3 runs use a
 fixed 640-by-480 source field, validate event coordinates against it, and
 uniformly resize and center it in the F3 field, preserving its aspect ratio.
-F3 receives normalized `(x, y, t, p)` event coordinates. Voxel and CLIP
-preprocessing continue to infer dimensions from observed maxima.
+F3 receives normalized `(x, y, t, p)` event coordinates. CLIP renders on the
+same fixed 640×480 source field; voxel preprocessing infers observed dimensions.
 Because EventGPT's files use NumPy
 object arrays, they require pickle loading; only use files from the trusted
 dataset source.
@@ -205,8 +205,68 @@ It is not guaranteed to improve throughput on every GPU or workload.
 F3 features remain uncached, and numerical results may differ slightly due to
 floating-point accumulation order.
 
-The semantic-adaptation pipeline first trains a CLS classifier without loading
+### Single-stage F3 + CLIP instruction training
+
+The `f3`, `clip`, and `f3-clip` backends train from scratch in one stage with
+frozen pretrained encoders and frozen Nemotron. Their default objective is
+autoregressive language NLL only, with no classification, CLS query, or
+grounding loss. All three use the same 128-query resampler and language
+projection. Run each with the same split, seed, window count and budget.
+
+The F3 CNN uses kernel/stride 4/4, 4/4, and 3/2, reducing each 640×480
+field to a 20×15 grid (300 tokens). Frozen CLIP ViT-B/32 provides 49 patch
+tokens per 224×224 event image; its CLS token is excluded. Both branches use
+the same 20 ms observation intervals and independently learned spatial,
+temporal and modality embeddings. They are separately normalized and projected
+to the shared 512-dimensional context before token concatenation. Three full
+windows yield 900, 147, and 1,047 input tokens for F3, CLIP, and fused,
+respectively. Empty windows are masked; no CLIP upsampling or fusion
+Transformer is used. Longer clips require a larger `--max-windows`.
+
+Run `bash scripts/train_f3_clip.sh`, or use the following command and adjust
+paths and batch size for your hardware. The script precomputes the CLIP cache
+for the selected training and validation files before training, and uses four
+CPU prefetch threads per modality and rank. This uses additional CPU and
+memory; compare examples per second rather than GPU power.
+
+```bash
+.venv/bin/torchrun --standalone --nproc-per-node=2 -m event_llm.cli train \
+  --distributed --backend f3-clip --data-root /workspace/datasets \
+  --annotations /workspace/datasets/EventGPT_Instruction_Subset.json \
+  --test-jsonl test.jsonl \
+  --train-limit 50000 --validation-limit 1000 --epochs 15 \
+  --micro-batch-size 1 --gradient-accumulation-steps 32 \
+  --data-workers 4 --precompute-clip-cache \
+  --output-dir runs/f3_clip_instruction
+```
+
+Use `--backend f3` or `--backend clip` with separate output directories for
+the standalone comparisons. No semantic-adaptation checkpoint is required.
+F3 fields are recomputed; frozen CLIP patches are cached independently, even
+in the fused backend. `--no-feature-cache` disables CLIP caching in training.
+`--precompute-clip-cache` is optional and requires `f3-clip` with caching
+enabled. It shifts CLIP work to a pre-training phase rather than eliminating
+it, and reuses existing cache entries. Train and validation files are split
+across ranks and processed in batches of up to `--micro-batch-size` files per
+rank. The cache needs disk space; changing a cache-keyed input or model
+requires new entries. Without precomputation, CLIP cache reads and CPU image
+preparation are prefetched, and cache misses within each micro-batch are
+encoded together. `--data-workers 0` disables prefetch.
+These settings do not change a process that is already running.
+New adapters are not compatible with older adapter checkpoints.
+
+The training configuration records trainable parameter and per-window input
+token counts, including the maximum across configured windows. Each epoch's
+`train_metrics.jsonl` records training-only elapsed
+time, global examples/second, and rank-0 peak allocated and reserved CUDA
+memory (GiB), excluding validation. Cache warm-up, batch size, window count,
+and data loading affect throughput; use the same settings for comparisons.
+
+### Legacy two-stage alternative
+
+The optional semantic-adaptation pipeline first trains a CLS classifier without loading
 Nemotron, then starts instruction training from the best semantic checkpoint.
+It is a separate legacy experiment, not part of the language-only comparison.
 Each stage has its own best checkpoint and optimizer; stage two loads stage-one
 F3 and resampler weights but starts a fresh optimizer.
 
@@ -424,24 +484,13 @@ pretraining's separate predictive/probe path is unchanged.
 
 Fresh F3 training sends each full **640×480×32** F3 field directly through
 three trainable convolutions: kernel 4/stride 4 to **160×120×128**, then
-kernel 3/stride 2 to **80×60×256**, then kernel 3/stride 2 to
-**40×30×512** (with the default hidden size). There is no fixed F3 pooling.
-The 1,200 spatial tokens per window receive learned spatial and window
-embeddings. Fresh F3 training defaults to three 20 ms windows (up to 60 ms),
-giving at most 3,600 spatial tokens cross-attended by 129 learned queries in
-the revised architecture: one dedicated CLS query plus 128 language queries;
-empty windows are masked. Longer clips raise an error instead of being truncated;
-use `--max-windows` to choose another limit. Warm-started adapters default to
-their checkpoint's window count. A shared two-layer Transformer encoder lets
-all 129 queries interact. The CLS output is LayerNorm+Linear classified; all
-129 outputs pass through the language projection to Nemotron.
-Fresh F3 training enables the CLS query by default; `--no-resampler-cls-token`
-opts out. `--resampler-queries` changes the number of non-CLS queries. Existing
-checkpoints preserve their saved CLS-to-language behavior; for an older CLS
-checkpoint, `--resampler-cls-to-lm` opts into sending CLS to the language model
-when warm-starting. `--no-resampler-cls-to-lm` opts out. Do not
-pass `--pool-size` or `--resampler-architecture conv_mlp` for F3 training; this
-architecture is named `spatial_downsample`.
+kernel 4/stride 4 to **40×30×256**, then kernel 3/stride 2 to
+**20×15×512** (with the default hidden size). The 300 spatial tokens per
+window receive learned spatial, temporal and modality embeddings. Three 20 ms
+windows give up to 900 F3 tokens; empty windows are masked. A shared two-layer
+Transformer processes 128 cross-attended queries before the language projection.
+Do not pass `--pool-size` or `--resampler-architecture conv_mlp` for F3
+training; this architecture is named `spatial_downsample`.
 
 The full fields and larger attention context increase memory and computation.
 Start with a small micro-batch and test GPU capacity. The adapter is trained;
@@ -449,8 +498,8 @@ F3 and Nemotron remain frozen unless `--finetune-f3` is selected for F3.
 This is a new architecture requiring a fresh compatible adapter checkpoint;
 improvements in answer quality are not guaranteed.
 
-Autoregressive F3 training defaults to `--micro-batch-size 2`,
-`--grounding-loss-weight 0.2`, and `--grounding-margin 0.2`. The pairwise
+Autoregressive F3 training defaults to `--micro-batch-size 1` and
+`--grounding-loss-weight 0`. The optional legacy pairwise
 grounding loss encourages a reference answer to be more likely with its
 own event features than with features from another example in the same
 micro-batch. Pairs with the same event or identical reference answers are
@@ -468,23 +517,15 @@ validation loss remains ordinary answer-token cross-entropy. Use
 `--micro-batch-size 1`. Diffusion and non-F3 backends keep grounding disabled
 by default.
 
-Autoregressive F3 training also defaults to an auxiliary event-class loss:
-
-```bash
---event-class-loss-weight 0.1
-```
-
-`0.1` remains the default for ordinary fresh instruction training; pass
-`--event-class-loss-weight 0` to disable it. Other backends and diffusion
-mode default to `0`. Training derives weak synset labels from matching
+Autoregressive F3 training defaults to `--event-class-loss-weight 0`. Optional
+legacy class supervision derives weak synset labels from matching
 `n########/n########_...` event paths, ignores unlabeled rows, and learns the
 classifier and shared resampler using cross-entropy alongside language loss.
-Fresh resamplers use the dedicated CLS token. Its classifier gradients flow
+If explicitly enabled, a dedicated CLS token's classifier gradients flow
 through the shared cross-attention and Transformer, including the 128 language
 tokens, without training the language projection. Classification and language
 loss share one resampler pass and its dropout realization; there is no
-additional language-model forward pass. Old checkpoints without a CLS-token
-configuration keep their original mean-pooled classifier behavior.
+additional language-model forward pass.
 Labels are assumed to describe the recording and should be verified before use;
 class supervision does not establish that generated answers are grounded.
 The checkpoint stores the training class vocabulary. A resampler checkpoint
@@ -492,8 +533,7 @@ without a classifier can be warm-started using `--init-checkpoint`; the new head
 starts randomly initialized. Use a new output directory. With a saved classifier,
 `validate_grounding` reports top-1 and top-5 accuracy only for validation rows
 whose path-derived classes occur in that training vocabulary.
-Existing checkpoints without a CLS token retain their saved architecture;
-they cannot be warm-started into a CLS-token architecture.
+The new spatial CNN and embeddings require freshly initialized adapters.
 
 For one data-parallel training run on both GPUs, use:
 
@@ -561,17 +601,30 @@ feature extraction used to determine the adapter dimensions.
 
 ### Check validation grounding
 
-The following reconstructs the checkpoint's held-out validation split and checks
-its hash before comparing reference-answer loss with matching, shifted, and
-zeroed F3 features. It also generates answers for inspection:
+The following supports autoregressive F3, CLIP and F3+CLIP checkpoints. It
+reconstructs the checkpoint's held-out validation split and checks its hash
+before comparing reference-answer loss with matched, swapped, zeroed and
+temporally shuffled features. It also generates answers for inspection:
 
 ```bash
 python -m event_llm.validate_grounding \
   --data-root "$DATA_ROOT" \
   --annotations "$DATA_ROOT/EventGPT_Instruction_Subset.json" \
-  --test-jsonl data/test.jsonl --checkpoint runs/f3_nemotron \
-  --output-dir runs/f3_nemotron_validation --count 128
+  --test-jsonl data/test.jsonl --checkpoint runs/f3_clip_instruction \
+  --output-dir runs/f3_clip_validation --count 128
 ```
+
+For fused checkpoints, `swapped_f3_loss` replaces only F3 features and their
+mask, while `swapped_clip_loss` replaces only CLIP features and their mask.
+`swapped_both_loss` (also named `swapped_loss` for compatibility) swaps both.
+Each uses the next validation example with a different event stream. A shared
+deterministic cyclic permutation shuffles nonempty temporal windows in both
+modalities together, preserving their alignment and leaving empty windows in
+place. `temporal_permutation` records each output window's source index.
+Examples with fewer than two nonempty windows have null temporal results and
+are excluded from temporal summary statistics. The report includes the count,
+mean loss, matched-better fraction and median loss difference for each
+ablation. Frozen CLIP features are cached independently of F3.
 
 The output directory must be new. A lower matching loss than shifted loss
 suggests sensitivity to the event, not necessarily correct grounding. The
@@ -611,10 +664,9 @@ settings for each comparison. Select the backend with `--backend clip` or
 `--backend voxel` on either training command above, and give each run its own
 `--output-dir`. Evaluate each checkpoint using the evaluation command below.
 
-The CLIP baseline splits each event stream into five equal-event-count frames,
-renders polarity in red/blue, uses frozen
-`openai/clip-vit-large-patch14-336`, and trains a projector plus EventGPT-style
-temporal/spatial mean aggregation. The first run downloads CLIP weights.
+The CLIP baseline renders red/blue polarity frames over the same time windows
+as F3, uses frozen `openai/clip-vit-base-patch32`, and feeds patch tokens into
+the shared resampler. The first run downloads CLIP weights.
 `--clip-model` can point to a compatible Hugging Face CLIP vision model and
 processor exported from an EventGPT checkpoint; the image-pretrained default
 is **not** EventGPT's event-fine-tuned encoder. The voxel baseline forms

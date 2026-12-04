@@ -57,6 +57,166 @@ def test_batch_loss_requests_features_together_when_supported():
     assert torch.isfinite(loss)
 
 
+def test_clip_precompute_covers_unique_train_and_validation_cache_keys(tmp_path, monkeypatch):
+    class ClipCache:
+        def __init__(self):
+            self.data_root = tmp_path
+            self.batches = []
+
+        def _cache_path(self, example, event_file):
+            return tmp_path / "cache" / example.event_data.replace("/", "_")
+
+        @contextmanager
+        def prefetch(self, examples, workers):
+            self.pending = list(examples)
+            assert workers == 2
+            yield
+            assert not self.pending
+
+        def get_many(self, examples):
+            assert examples == self.pending[:len(examples)]
+            del self.pending[:len(examples)]
+            self.batches.append([example.event_data for example in examples])
+
+    barriers = []
+    monkeypatch.setattr(train.dist, "barrier", lambda: barriers.append(True))
+    examples = [Example(str(i), f"{i}.npy", "q", "a") for i in range(5)]
+    train_examples = [examples[0], examples[1], examples[0], examples[2]]
+    validation = [examples[2], examples[3], examples[4]]
+    caches = [ClipCache(), ClipCache()]
+    for rank, cache in enumerate(caches):
+        train._precompute_clip_cache(
+            [(cache, train_examples), (cache, validation)], 2, 2, rank, 2,
+        )
+    assert caches[0].batches == [["0.npy", "2.npy"], ["3.npy"]]
+    assert caches[1].batches == [["1.npy"], ["4.npy"]]
+    assert len(barriers) == 4
+
+
+def _clip_precompute_distributed_worker(rank: int, root: str) -> None:
+    from event_llm.baselines import CLIPFeatureCache, CLIPFeatureExtractor
+
+    torch.set_num_threads(1)
+    root_path = Path(root)
+    torch.distributed.init_process_group(
+        "gloo", init_method=(root_path / "clip-rendezvous").as_uri(), rank=rank, world_size=2,
+    )
+    try:
+        extractor = CLIPFeatureExtractor.__new__(CLIPFeatureExtractor)
+        extractor.model_name, extractor.window_ms = "clip-test", 20
+        extractor.max_windows, extractor.pool_size, extractor.cache_pool_size = 1, 8, 0
+        extractor.prepare = lambda path: (torch.tensor([[int(path.stem)]]), torch.tensor([True]))
+        batches = []
+
+        def encode(items):
+            batches.append(len(items))
+            return [(pixels.float(), mask) for pixels, mask in items]
+
+        extractor.extract_prepared_batch = encode
+        cache = CLIPFeatureCache(extractor, root_path, root_path / "cache")
+        examples = [Example(str(i), f"{i}.npy", "q", "a") for i in range(5)]
+        train._precompute_clip_cache(
+            [(cache, examples[:3] + examples[:1]), (cache, examples[3:])], 2, 1, rank, 2,
+        )
+        (root_path / f"clip-batches-{rank}.json").write_text(json.dumps(batches))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_clip_precompute_distributed_populates_shared_cache(tmp_path):
+    (tmp_path / "event_npy").mkdir()
+    for i in range(5):
+        (tmp_path / "event_npy" / f"{i}.npy").touch()
+    torch.multiprocessing.start_processes(
+        _clip_precompute_distributed_worker, args=(str(tmp_path),), nprocs=2, start_method="spawn",
+    )
+    batches = [
+        json.loads((tmp_path / f"clip-batches-{rank}.json").read_text())
+        for rank in range(2)
+    ]
+    assert sum(map(sum, batches)) == 5
+    files = list((tmp_path / "cache").glob("*.pt"))
+    assert len(files) == 5
+    values = sorted(torch.load(path, weights_only=True)["features"].item() for path in files)
+    assert values == list(range(5))
+
+
+@pytest.mark.parametrize(("backend", "disabled"), [("f3", False), ("f3-clip", True)])
+def test_clip_precompute_rejects_incompatible_settings(tmp_path, backend, disabled):
+    args = _args(tmp_path, "invalid")
+    args.backend = backend
+    args.precompute_clip_cache = True
+    args.no_feature_cache = disabled
+    with pytest.raises(ValueError, match="requires f3-clip and feature caching"):
+        train.run_training(args)
+
+
+def test_fusion_precomputes_selected_files_before_loading_language_model(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    warmed = []
+
+    class Extractor:
+        def __init__(self):
+            self.f3 = type("F3", (), {})()
+
+    class ClipCache:
+        def __init__(self, root):
+            self.data_root = root
+
+        def _cache_path(self, example, event_file):
+            return tmp_path / "cache" / example.event_data
+
+        @contextmanager
+        def prefetch(self, examples, workers):
+            self.pending = list(examples)
+            yield
+            assert not self.pending
+
+        def get_many(self, examples):
+            assert examples == self.pending[:len(examples)]
+            del self.pending[:len(examples)]
+            warmed.extend(example.event_data for example in examples)
+
+    class FusionCache(Cache):
+        def __init__(self, extractor, root, cache_dir, enabled):
+            super().__init__()
+            assert enabled
+            self.clip_cache = ClipCache(root)
+
+        def get(self, example):
+            feature, mask = super().get(example)
+            feature = feature.unsqueeze(0)
+            return (feature, feature), (mask, mask)
+
+        def get_many(self, examples):
+            return [self.get(example) for example in examples]
+
+    class LM:
+        hidden_size = 1
+
+        def __init__(self, *args, **kwargs):
+            assert sorted(warmed) == [f"{i}.npy" for i in range(8)]
+
+        def batch_loss(self, adapter, features, masks, questions, answers):
+            return adapter(features[0]).square().mean()
+
+        def loss(self, adapter, features, masks, question, answer):
+            return adapter(features[0]).square().mean()
+
+    monkeypatch.setattr(train, "F3CLIPFeatureExtractor", Extractor)
+    monkeypatch.setattr(train, "F3CLIPFeatureCache", FusionCache)
+    monkeypatch.setattr(train, "CLIPFeatureCache", ClipCache)
+    monkeypatch.setattr(train, "build_extractor", lambda *args: Extractor())
+    monkeypatch.setattr(train, "NemotronLanguageModel", LM)
+    args = _args(tmp_path, "run")
+    args.backend, args.precompute_clip_cache = "f3-clip", True
+    train.run_training(args)
+    config = json.loads((tmp_path / "run" / "config.json").read_text())
+    assert config["precompute_clip_cache"]
+
+
 def _configure_fakes(set_attribute) -> None:
     examples = [Example(str(i), f"{i}.npy", "question", "answer") for i in range(8)]
     set_attribute(train, "load_eventgpt_examples", lambda path: examples)
@@ -137,7 +297,7 @@ def test_training_logs_batched_and_uneven_progress(tmp_path: Path, monkeypatch) 
         assert torch.allclose(single_state[key], distributed_state[key], atol=1e-6)
 
 
-def test_f3_defaults_apply_grounding_to_eligible_pairs(tmp_path: Path, monkeypatch) -> None:
+def test_f3_grounding_can_be_explicitly_enabled(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
     _configure_fakes(monkeypatch.setattr)
@@ -159,8 +319,8 @@ def test_f3_defaults_apply_grounding_to_eligible_pairs(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(train, "NemotronLanguageModel", GroundingLM)
     args = _args(tmp_path, "grounding")
-    args.micro_batch_size = None
-    args.grounding_loss_weight = None
+    args.micro_batch_size = 2
+    args.grounding_loss_weight = 0.2
     train.run_training(args)
     config = json.loads((tmp_path / "grounding" / "config.json").read_text())
     assert calls and all(count == 2 for count in calls)
@@ -189,7 +349,7 @@ def test_grounding_defaults_preserve_other_training_modes(tmp_path: Path, monkey
 
 def test_grounding_requires_real_pair_capacity_and_can_be_disabled(tmp_path: Path, monkeypatch) -> None:
     args = _args(tmp_path, "run")
-    args.grounding_loss_weight = None
+    args.grounding_loss_weight = 0.2
     args.micro_batch_size = 1
     with pytest.raises(ValueError, match="use --grounding-loss-weight 0"):
         train.run_training(args)
@@ -238,7 +398,7 @@ def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monke
 
         def batch_loss(self, adapter, features, masks, questions, answers, event_encoding=None):
             embeddings, mask = event_encoding if event_encoding is not None else adapter(features, masks)
-            assert embeddings.shape == (len(questions), 4, 3)
+            assert embeddings.shape == (len(questions), 128, 3)
             assert mask.all()
             return embeddings.square().mean()
 
@@ -249,20 +409,19 @@ def test_resampler_training_saves_reloadable_configuration(tmp_path: Path, monke
     monkeypatch.setattr(train, "NemotronLanguageModel", LM)
     args = _args(tmp_path, "resampler")
     args.event_class_loss_weight = None
-    args.resampler_queries = 3
     args.max_windows = 2
     args.adapter_hidden_size, args.attention_heads, args.transformer_layers = 8, 2, 1
     train.run_training(args)
     output = tmp_path / "resampler"
     config = json.loads((output / "config.json").read_text())
-    assert (config["adapter_variant"], config["resampler_queries"]) == ("resampler", 3)
+    assert (config["adapter_variant"], config["resampler_queries"]) == ("resampler", 128)
     assert config["resampler_architecture"] == "spatial_downsample"
     assert config["f3_raw_features"] is True
     assert config["f3_input_size"] == [640, 480]
     assert config["resampler_classifier_input"] == "latent"
-    assert config["resampler_cls_to_lm"] is True
-    assert config["event_class_loss_weight"] == pytest.approx(0.1)
-    assert len(config["event_class_names"]) == 5
+    assert config["resampler_cls_to_lm"] is False
+    assert config["event_class_loss_weight"] == 0
+    assert not config["event_class_names"]
     assert config["f3_crop_sensor"] is True
     assert config["f3_pool_mode"] == "none"
     adapter = real_build_adapter(config)
@@ -638,6 +797,12 @@ def test_training_resolves_spatial_convention(
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
     _configure_fakes(monkeypatch.setattr)
+    if backend == "clip":
+        class ClipCache(Cache):
+            def get(self, example):
+                features, mask = super().get(example)
+                return features.unsqueeze(0), mask
+        monkeypatch.setattr(train, "FeatureCache", ClipCache)
     seen = []
     monkeypatch.setattr(train, "build_extractor", lambda config, device: seen.append(config.copy()))
     monkeypatch.setattr(train, "_initialize_adapter", lambda *args: None)
@@ -658,9 +823,9 @@ def test_training_resolves_spatial_convention(
     assert seen[0]["f3_preserve_aspect_ratio"] is expected
     assert config["f3_preserve_aspect_ratio"] is expected
     assert config["f3_center_sensor"] is args.f3_center_sensor
-    assert config["max_windows"] == (5 if source is not None or backend != "f3" else 3)
+    assert config["max_windows"] == (5 if source is not None or backend == "voxel" else 3)
     if backend != "f3":
-        assert config["adapter_variant"] == "standard"
+        assert config["adapter_variant"] == ("resampler" if backend == "clip" else "standard")
         assert config["pool_size"] == 8
         assert config["f3_crop_sensor"] is False
         assert config["f3_pool_mode"] == "avg"
@@ -749,6 +914,12 @@ def test_training_resolves_time_convention(
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
     _configure_fakes(monkeypatch.setattr)
+    if backend == "clip":
+        class ClipCache(Cache):
+            def get(self, example):
+                features, mask = super().get(example)
+                return features.unsqueeze(0), mask
+        monkeypatch.setattr(train, "FeatureCache", ClipCache)
     seen = []
     monkeypatch.setattr(train, "build_extractor", lambda config, device: seen.append(config.copy()))
     monkeypatch.setattr(train, "_initialize_adapter", lambda *args: None)
@@ -904,6 +1075,150 @@ def test_resampler_class_loss_trains_shared_features_and_skips_unlabeled() -> No
         unlabeled, FeatureCache(), Model(), adapter, "autoregressive",
         event_class_loss_weight=0.1, event_class_indices=indices,
     ).item() == 0
+
+
+def test_fused_batch_loss_combines_language_and_classification():
+    from event_llm.models import ResamplerEventAdapter
+
+    examples = [
+        Example("0", "n00000001/n00000001_1.npy", "q", "a"),
+        Example("1", "other/other_1.npy", "q", "a"),
+    ]
+
+    class FusedCache:
+        def get(self, example):
+            return (torch.ones(1, 2, 2, 4), torch.ones(1, 3, 6)), (
+                torch.tensor([True]), torch.tensor([True]),
+            )
+
+    class Model:
+        device = torch.device("cpu")
+
+        def batch_loss(self, adapter, features, masks, questions, answers, event_encoding=None):
+            assert event_encoding is not None
+            return event_encoding[0].square().mean()
+
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, clip_feature_dim=6, lm_hidden_size=12, max_windows=1, pool_size=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_queries=128, num_event_classes=1000, cls_token=True, clip_num_patches=3,
+    ).eval()
+    features, masks = FusedCache().get(examples[0])
+    batched_features = tuple(torch.stack([part, part]) for part in features)
+    batched_masks = tuple(torch.stack([part, part]) for part in masks)
+    embeddings, _, logits = adapter.forward_with_classification(batched_features, batched_masks)
+    expected = embeddings.square().mean() + 0.2 * torch.nn.functional.cross_entropy(
+        logits[:1], torch.tensor([0]), reduction="sum",
+    ) / 2
+    loss = train._batch_loss(
+        examples, FusedCache(), Model(), adapter, "autoregressive",
+        event_class_loss_weight=0.2, event_class_indices={"n00000001": 0},
+    )
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    assert adapter.clip_projection.weight.grad.abs().sum() > 0
+    assert adapter.event_classifier.weight.grad.abs().sum() > 0
+    assert adapter.output_projection[1].weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("backend", ["f3", "clip", "f3-clip"])
+def test_comparison_training_saves_reloadable_single_stage_checkpoint(tmp_path, monkeypatch, backend):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    real_build_adapter = train.build_adapter
+    _configure_fakes(monkeypatch.setattr)
+    examples = [
+        Example(str(i), f"n{i:08d}/n{i:08d}_1.npy", "question", "answer")
+        for i in range(3)
+    ]
+    monkeypatch.setattr(
+        train, "select_train_validation_examples",
+        lambda *args, **kwargs: (examples[:2], examples[2:], 0),
+    )
+    monkeypatch.setattr(train, "build_adapter", real_build_adapter)
+
+    class FusedCache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, example):
+            f3, clip = torch.ones(1, 640, 480, 1), torch.ones(1, 49, 6)
+            mask = torch.tensor([True])
+            if backend == "f3-clip":
+                return (f3, clip), (mask, mask)
+            return (f3 if backend == "f3" else clip), mask
+
+    class LM:
+        hidden_size = 3
+        device = torch.device("cpu")
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def batch_loss(self, adapter, features, masks, questions, answers, event_encoding=None):
+            embeddings, mask = event_encoding if event_encoding is not None else adapter(features, masks)
+            assert embeddings.shape == (len(questions), 128, 3) and mask.all()
+            return embeddings.square().mean()
+
+        def loss(self, adapter, features, masks, question, answer, event_encoding=None):
+            features = (tuple(part.unsqueeze(0) for part in features)
+                        if isinstance(features, tuple) else features.unsqueeze(0))
+            masks = (tuple(part.unsqueeze(0) for part in masks)
+                     if isinstance(masks, tuple) else masks.unsqueeze(0))
+            return self.batch_loss(adapter, features, masks, [question], [answer], event_encoding)
+
+    monkeypatch.setattr(train, "FeatureCache", FusedCache)
+    monkeypatch.setattr(train, "NemotronLanguageModel", LM)
+    args = _args(tmp_path, "fused")
+    args.backend = backend
+    args.grounding_loss_weight = None
+    args.event_class_loss_weight = None
+    args.max_windows = 1
+    args.adapter_hidden_size, args.attention_heads, args.transformer_layers = 8, 2, 1
+    train.run_training(args)
+    output = tmp_path / "fused"
+    config = json.loads((output / "config.json").read_text())
+    assert config["event_class_names"] == []
+    assert config["event_class_loss_weight"] == 0
+    assert config["grounding_loss_weight"] == 0
+    assert not config["resampler_cls_token"] and not config["resampler_cls_to_lm"]
+    assert config["resampler_queries"] == 128
+    assert config["clip_num_patches"] == (49 if backend != "f3" else 0)
+    assert not config["finetune_f3"]
+    restored = real_build_adapter(config)
+    restored.load_state_dict(torch.load(output / "adapter.pt", weights_only=True), strict=True)
+    expected = {"f3": 300 if backend != "clip" else 0, "clip": 49 if backend != "f3" else 0}
+    expected["total"] = expected["f3"] + expected["clip"]
+    assert config["input_tokens_per_window"] == expected
+    assert config["max_input_tokens"] == expected["total"]
+    assert config["trainable_parameter_count"] == sum(p.numel() for p in restored.parameters())
+    metrics = json.loads((output / "train_metrics.jsonl").read_text())
+    assert metrics["training_examples_per_second"] > 0
+    assert metrics["rank0_train_peak_allocated_gib"] is None
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        (["--finetune-f3"], "requires frozen backbones"),
+        (["--grounding-loss-weight", "0.2"], "does not use grounding"),
+        (["--event-class-loss-weight", "0.2"], "does not use classification"),
+        (["--resampler-cls-to-lm"], "language queries only"),
+        (["--resampler-queries", "10"], "requires 128 language queries"),
+    ],
+)
+def test_fused_training_rejects_incompatible_settings(tmp_path, options, error):
+    args = _args(tmp_path, "invalid")
+    args.backend = "f3-clip"
+    args.event_class_loss_weight = None
+    extra = _build_parser().parse_args(["train", "--backend", "f3-clip", *options])
+    for option in ("finetune_f3", "grounding_loss_weight", "event_class_loss_weight",
+                   "resampler_cls_to_lm", "resampler_queries"):
+        value = getattr(extra, option)
+        if value is not None:
+            setattr(args, option, value)
+    with pytest.raises(ValueError, match=error):
+        train.run_training(args)
 
 
 @pytest.mark.parametrize(

@@ -96,9 +96,9 @@ def test_spatial_downsample_preserves_rectangular_grid_and_masks(gradient_checkp
         lambda _, inputs: attention_shapes.append(inputs[1].shape)
     )
     out, out_mask, logits = adapter.forward_with_classification(features, mask)
-    assert seen[0] == (3, 16, 40, 30)
-    assert attention_shapes[0] == (1, 3600, 16)
-    assert adapter.spatial_embedding.shape == (1, 1200, 16)
+    assert seen[0] == (3, 16, 20, 15)
+    assert attention_shapes[0] == (1, 900, 16)
+    assert adapter.spatial_embedding.shape == (1, 300, 16)
     assert out.shape == (1, 5, 12) and out_mask.all()
     assert logits.shape == (1, 3)
     (out.square().mean() + logits.square().mean()).backward()
@@ -156,6 +156,418 @@ def test_cls_token_is_shared_with_all_language_queries_and_classifier():
     assert adapter.classifier_norm.weight.grad.abs().sum() > 0
     assert adapter.event_classifier.weight.grad.abs().sum() > 0
     torch.testing.assert_close(adapter.classify(features, mask), logits.detach())
+
+
+def test_fused_resampler_concatenates_masked_features_for_both_heads():
+    torch.manual_seed(4)
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, clip_feature_dim=6, lm_hidden_size=12, max_windows=2,
+        pool_size=2, adapter_hidden_size=16, attention_heads=4,
+        transformer_layers=1, num_queries=128, num_event_classes=1000, cls_token=True,
+        clip_num_patches=3,
+    ).eval()
+    f3 = torch.randn(2, 2, 2, 2, 4)
+    clip = torch.randn(2, 2, 3, 6)
+    f3_mask = torch.tensor([[True, False], [False, False]])
+    clip_mask = torch.tensor([[False, True], [False, False]])
+    attention = []
+    adapter.cross_attention.register_forward_pre_hook(
+        lambda _, inputs: attention.append((inputs[0].shape, inputs[1].shape))
+    )
+    output, mask, logits = adapter.forward_with_classification((f3, clip), (f3_mask, clip_mask))
+    assert attention[0] == (torch.Size([2, 129, 16]), torch.Size([2, 14, 16]))
+    assert output.shape == (2, 128, 12)
+    assert logits.shape == (2, 1000)
+    assert mask[0].all() and not mask[1].any()
+    assert torch.isfinite(output).all() and torch.count_nonzero(output[1]) == 0
+    modified_f3, modified_clip = f3.clone(), clip.clone()
+    modified_f3[0, 1] = 1000
+    modified_clip[0, 0] = 1000
+    changed, _, changed_logits = adapter.forward_with_classification(
+        (modified_f3, modified_clip), (f3_mask, clip_mask),
+    )
+    torch.testing.assert_close(output[0], changed[0])
+    torch.testing.assert_close(logits[0], changed_logits[0])
+    (output[0].square().mean() + logits[0].square().mean()).backward()
+    assert adapter.clip_projection.weight.grad.abs().sum() > 0
+    assert adapter.spatial_encoder[0].weight.grad.abs().sum() > 0
+    assert adapter.cls_query.grad.abs().sum() > 0
+    assert adapter.queries.grad.abs().sum() > 0
+    with pytest.raises(ValueError, match="matching structures"):
+        adapter((f3, clip), f3_mask)
+
+
+def test_fused_features_reach_language_model_without_precomputed_encoding():
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device = torch.device("cpu")
+    lm.dtype = torch.float32
+    lm._use_causal_attention = lambda: None
+    lm._prompt_ids = lambda question: torch.tensor([[1, 2]])
+    lm.model = SimpleNamespace(get_input_embeddings=lambda: torch.nn.Embedding(3, 12))
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, clip_feature_dim=6, lm_hidden_size=12, max_windows=1, pool_size=2,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        num_queries=128, num_event_classes=1000, cls_token=True, clip_num_patches=3,
+    ).eval()
+    features = (torch.randn(1, 2, 2, 4), torch.randn(1, 3, 6))
+    masks = (torch.tensor([True]), torch.tensor([True]))
+    embeddings, mask, labels = lm._embeddings(adapter, features, masks, "question")
+    assert embeddings.shape == (1, 130, 12)
+    assert mask.shape == (1, 130) and mask.all()
+    assert labels is None
+
+
+def test_embedding_rms_accepts_paired_features_and_masks():
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device = torch.device("cpu")
+    lm._prompt_ids = lambda question: torch.tensor([[1, 2]])
+    embedding = torch.nn.Embedding(3, 12)
+    lm.model = SimpleNamespace(get_input_embeddings=lambda: embedding)
+    adapter = ResamplerEventAdapter(
+        feature_dim=4, clip_feature_dim=6, clip_num_patches=3, lm_hidden_size=12,
+        max_windows=1, pool_size=2, adapter_hidden_size=16, attention_heads=4,
+        transformer_layers=1, num_queries=128,
+    ).eval()
+    features = (torch.randn(1, 2, 2, 4), torch.randn(1, 3, 6))
+    masks = (torch.tensor([True]), torch.tensor([True]))
+    event_rms, text_rms = lm.embedding_rms(adapter, features, masks, "question")
+    assert event_rms > 0 and text_rms > 0
+
+
+def test_fused_extractor_preserves_both_masks_and_cache_identity(tmp_path):
+    class Extractor:
+        window_ms, max_windows, pool_size = 20, 2, 2
+        trainable = False
+
+        def __init__(self, name, mask):
+            self.model_name, self.mask, self.calls = name, mask, 0
+
+        def extract(self, path):
+            self.calls += 1
+            return torch.full((2, 1), self.calls), torch.tensor(self.mask)
+
+    f3 = Extractor("f3", [True, False])
+    clip = Extractor("clip-a", [False, True])
+    extractor = baselines.F3CLIPFeatureExtractor(f3, clip)
+    (tmp_path / "event_npy").mkdir()
+    event = tmp_path / "event_npy" / "event.npy"
+    event.touch()
+    example = Example("1", "event.npy", "question", "answer")
+    cache = baselines.F3CLIPFeatureCache(extractor, tmp_path, tmp_path / "cache")
+    features, masks = cache.get(example)
+    assert masks[0].tolist() == [True, False] and masks[1].tolist() == [False, True]
+    cached_features, _ = cache.get(example)
+    assert torch.equal(features[1], cached_features[1])
+    assert (f3.calls, clip.calls) == (2, 1)
+    other_clip = Extractor("clip-b", [True, True])
+    other = baselines.F3CLIPFeatureCache(
+        baselines.F3CLIPFeatureExtractor(f3, other_clip), tmp_path, tmp_path / "cache",
+    )
+    _, other_masks = other.get(example)
+    assert other_masks[1].tolist() == [True, True]
+    assert (f3.calls, other_clip.calls) == (3, 1)
+
+
+def test_clip_batched_extraction_matches_individual_windows():
+    extractor = baselines.CLIPFeatureExtractor.__new__(baselines.CLIPFeatureExtractor)
+    extractor.device, extractor.dtype, extractor.max_windows = torch.device("cpu"), torch.float32, 3
+
+    class Model:
+        def __init__(self):
+            self.sizes = []
+
+        def __call__(self, pixel_values):
+            self.sizes.append(len(pixel_values))
+            values = pixel_values.flatten(1).mean(dim=1)
+            tokens = torch.stack((values, values + 1, values + 2), dim=1).unsqueeze(-1)
+            return SimpleNamespace(last_hidden_state=tokens)
+
+    extractor.model = Model()
+    prepared = [
+        (torch.tensor([[[[1.0]]], [[[2.0]]]]), torch.tensor([True, False, True])),
+        (torch.tensor([[[[3.0]]]]), torch.tensor([False, True, False])),
+    ]
+    expected = [extractor.extract_prepared_batch([item])[0] for item in prepared]
+    actual = extractor.extract_prepared_batch(prepared)
+    assert extractor.model.sizes == [2, 1, 3]
+    for (features, mask), (expected_features, expected_mask) in zip(actual, expected, strict=True):
+        torch.testing.assert_close(features, expected_features)
+        assert torch.equal(mask, expected_mask)
+
+
+def test_clip_real_preprocessing_and_batched_encoder_match_sequential(tmp_path):
+    from transformers import CLIPImageProcessor, CLIPVisionConfig, CLIPVisionModel
+
+    extractor = baselines.CLIPFeatureExtractor.__new__(baselines.CLIPFeatureExtractor)
+    extractor.device, extractor.dtype = torch.device("cpu"), torch.float32
+    extractor.window_ms, extractor.max_windows = 20, 3
+    extractor.processor = CLIPImageProcessor(
+        size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32},
+    )
+    extractor.model = CLIPVisionModel(CLIPVisionConfig(
+        image_size=32, patch_size=16, hidden_size=16, intermediate_size=32,
+        num_hidden_layers=1, num_attention_heads=4,
+    )).eval()
+    paths = [tmp_path / "a.npy", tmp_path / "b.npy"]
+    for path, times in zip(paths, ([0, 1000, 41000], [0, 1000]), strict=True):
+        np.save(path, {
+            "x": np.array([3, 5, 6][:len(times)]),
+            "y": np.array([7, 9, 10][:len(times)]),
+            "t": np.array(times),
+            "p": np.array([0, 1, 0][:len(times)]),
+        })
+    prepared = [extractor.prepare(path) for path in paths]
+    assert prepared[0][1].tolist() == [True, False, True]
+    assert prepared[1][1].tolist() == [True, False, False]
+    sequential = [extractor.extract(path) for path in paths]
+    batched = extractor.extract_prepared_batch(prepared)
+    for (features, mask), (expected, expected_mask) in zip(batched, sequential, strict=True):
+        torch.testing.assert_close(features, expected, rtol=2e-3, atol=2e-3)
+        assert torch.equal(mask, expected_mask)
+
+
+def test_clip_cache_prefetch_batches_misses_preserves_order_and_reuses_cache(tmp_path):
+    import threading
+
+    extractor = baselines.CLIPFeatureExtractor.__new__(baselines.CLIPFeatureExtractor)
+    extractor.model_name, extractor.window_ms = "clip-test", 20
+    extractor.max_windows, extractor.pool_size, extractor.cache_pool_size = 1, 8, 0
+    main_thread = threading.get_ident()
+    ready = threading.Event()
+    calls = []
+    batches = []
+
+    def prepare(path):
+        assert threading.get_ident() != main_thread
+        calls.append(path.name)
+        if path.name == "1.npy":
+            ready.set()
+        return torch.tensor([[int(path.stem)]]), torch.tensor([True])
+
+    def extract_batch(prepared):
+        assert threading.get_ident() == main_thread
+        batches.append(len(prepared))
+        return [(pixels.float(), mask) for pixels, mask in prepared]
+
+    extractor.prepare = prepare
+    extractor.extract_prepared_batch = extract_batch
+    (tmp_path / "event_npy").mkdir()
+    for i in range(3):
+        (tmp_path / "event_npy" / f"{i}.npy").touch()
+    examples = [Example(str(i), f"{i}.npy", "q", "a") for i in (0, 1, 0, 2)]
+    cache = baselines.CLIPFeatureCache(extractor, tmp_path, tmp_path / "cache")
+    with cache.prefetch(examples, workers=2):
+        assert ready.wait(timeout=5)
+        values = cache.get_many(examples[:3]) + cache.get_many(examples[3:])
+    assert [features.item() for features, _ in values] == [0, 1, 0, 2]
+    assert batches == [2, 1]
+    assert cache._clip_pending is None
+
+    calls.clear()
+    with cache.prefetch(examples, workers=2):
+        cached = cache.get_many(examples)
+    assert not calls and batches == [2, 1]
+    assert [features.item() for features, _ in cached] == [0, 1, 0, 2]
+    (tmp_path / "event_npy" / "3.npy").touch()
+    mixed = [examples[0], Example("3", "3.npy", "q", "a")]
+    with cache.prefetch(mixed, workers=2):
+        values = cache.get_many(mixed)
+    assert [features.item() for features, _ in values] == [0, 3]
+    assert calls == ["3.npy"] and batches == [2, 1, 1]
+
+
+def test_clip_prefetch_propagates_errors_and_validates_order(tmp_path):
+    extractor = baselines.CLIPFeatureExtractor.__new__(baselines.CLIPFeatureExtractor)
+    extractor.model_name, extractor.window_ms = "clip-test", 20
+    extractor.max_windows, extractor.pool_size, extractor.cache_pool_size = 1, 8, 0
+    (tmp_path / "event_npy").mkdir()
+    for name in ("bad.npy", "other.npy"):
+        (tmp_path / "event_npy" / name).touch()
+    bad = Example("bad", "bad.npy", "q", "a")
+    other = Example("other", "other.npy", "q", "a")
+
+    def fail(path):
+        raise ValueError(f"Bad event file: {path.name}")
+
+    extractor.prepare = fail
+    cache = baselines.CLIPFeatureCache(extractor, tmp_path, tmp_path / "cache")
+    with pytest.raises(ValueError, match="Bad event file"):
+        with cache.prefetch([bad], workers=1):
+            cache.get(bad)
+    assert cache._clip_pending is None
+    with pytest.raises(RuntimeError, match="prefetch order mismatch"):
+        with cache.prefetch([bad], workers=1):
+            cache.get(other)
+    assert cache._clip_pending is None
+
+
+def test_clip_cache_batches_without_cache_or_workers(tmp_path):
+    extractor = baselines.CLIPFeatureExtractor.__new__(baselines.CLIPFeatureExtractor)
+    extractor.model_name, extractor.window_ms = "clip-test", 20
+    extractor.max_windows, extractor.pool_size = 1, 8
+    calls = []
+    extractor.prepare = lambda path: (torch.tensor([[int(path.stem)]]), torch.tensor([True]))
+
+    def encode(items):
+        calls.append(len(items))
+        return [(pixels.float(), mask) for pixels, mask in items]
+
+    extractor.extract_prepared_batch = encode
+    (tmp_path / "event_npy").mkdir()
+    examples = [Example(str(i), f"{i}.npy", "q", "a") for i in range(2)]
+    for example in examples:
+        (tmp_path / "event_npy" / example.event_data).touch()
+    cache = baselines.CLIPFeatureCache(extractor, tmp_path, tmp_path / "cache", enabled=False)
+    with cache.prefetch(examples, workers=0):
+        first = cache.get_many(examples)
+    second = cache.get_many(examples)
+    assert calls == [2, 2]
+    assert [features.item() for features, _ in first] == [0, 1]
+    assert [features.item() for features, _ in second] == [0, 1]
+    assert not (tmp_path / "cache").exists()
+
+
+def test_fusion_prefetch_keeps_f3_and_clip_aligned_across_batches(tmp_path):
+    f3 = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    f3.model_name, f3.window_ms, f3.max_windows, f3.pool_size = "f3-test", 20, 1, 1
+    f3.trainable = False
+    f3._prepare_windows = lambda path: [
+        (0, np.array([[int(path.stem)]], dtype=np.float32), None),
+    ]
+    f3.extract_prepared = lambda windows: (
+        torch.from_numpy(windows[0][1]), torch.tensor([True]),
+    )
+    clip = baselines.CLIPFeatureExtractor.__new__(baselines.CLIPFeatureExtractor)
+    clip.model_name, clip.window_ms, clip.max_windows = "clip-test", 20, 1
+    clip.pool_size, clip.cache_pool_size = 1, 0
+    clip.prepare = lambda path: (torch.tensor([[int(path.stem)]]), torch.tensor([True]))
+    clip.extract_prepared_batch = lambda items: [(pixels.float(), mask) for pixels, mask in items]
+    (tmp_path / "event_npy").mkdir()
+    examples = [Example(str(i), f"{i}.npy", "q", "a") for i in range(5)]
+    for example in examples:
+        (tmp_path / "event_npy" / example.event_data).touch()
+    cache = baselines.F3CLIPFeatureCache(
+        baselines.F3CLIPFeatureExtractor(f3, clip), tmp_path, tmp_path / "cache",
+    )
+    with cache.prefetch(iter(examples), workers=2):
+        outputs = cache.get_many(examples[:3]) + cache.get_many(examples[3:])
+    for i, ((f3_features, clip_features), (f3_mask, clip_mask)) in enumerate(outputs):
+        assert f3_features.item() == clip_features.item() == i
+        assert f3_mask.tolist() == clip_mask.tolist() == [True]
+
+
+@pytest.mark.parametrize(("backend", "token_count"), [("f3", 900), ("clip", 147), ("f3-clip", 1047)])
+def test_comparison_resampler_shapes_masks_and_gradient_flow(backend, token_count):
+    config = dict(
+        backend=backend, adapter_variant="resampler", feature_dim=4 if backend != "clip" else 6,
+        clip_feature_dim=6 if backend == "f3-clip" else 0, clip_num_patches=49,
+        lm_hidden_size=12, max_windows=3, pool_size=24, adapter_hidden_size=16,
+        attention_heads=4, transformer_layers=1, resampler_architecture="spatial_downsample",
+        f3_input_size=[640, 480], resampler_queries=128,
+    )
+    adapter = baselines.build_adapter(config).eval()
+    f3 = torch.randn(1, 3, 640, 480, 4)
+    clip = torch.randn(1, 3, 49, 6)
+    mask = torch.tensor([[True, False, True]])
+    features = (f3, clip) if backend == "f3-clip" else f3 if backend == "f3" else clip
+    masks = (mask, mask) if backend == "f3-clip" else mask
+    seen = []
+    def observe(_, inputs, kwargs):
+        seen.append((inputs[0].shape, inputs[1].shape, kwargs["key_padding_mask"].clone()))
+    adapter.cross_attention.register_forward_pre_hook(observe, with_kwargs=True)
+    output, output_mask = adapter(features, masks)
+    assert output.shape == (1, 128, 12) and output_mask.all()
+    assert seen[0][0] == (1, 128, 16) and seen[0][1] == (1, token_count, 16)
+    expected_mask = []
+    if backend != "clip":
+        expected_mask.extend([False] * 300 + [True] * 300 + [False] * 300)
+    if backend != "f3":
+        expected_mask.extend([False] * 49 + [True] * 49 + [False] * 49)
+    assert seen[0][2].tolist() == [expected_mask]
+    output.square().mean().backward()
+    assert adapter.queries.grad.abs().sum() > 0
+    assert adapter.cross_attention.in_proj_weight.grad.abs().sum() > 0
+    assert adapter.output_projection[-1].weight.grad.abs().sum() > 0
+    if backend != "clip":
+        assert adapter.spatial_encoder[3].stride == (4, 4)
+        assert adapter.spatial_encoder[0].weight.grad.abs().sum() > 0
+        assert adapter.f3_norm.weight.grad.abs().sum() > 0
+    if backend != "f3":
+        assert adapter.clip_projection.weight.grad.abs().sum() > 0
+        assert adapter.clip_norm.weight.grad.abs().sum() > 0
+
+
+def test_fused_context_matches_independent_branches_with_shared_weights():
+    common = dict(
+        adapter_variant="resampler", lm_hidden_size=12, max_windows=1, pool_size=24,
+        adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
+        resampler_architecture="spatial_downsample", f3_input_size=[640, 480],
+        resampler_queries=128, clip_num_patches=49,
+    )
+    f3_adapter = baselines.build_adapter({**common, "backend": "f3", "feature_dim": 4}).eval()
+    clip_adapter = baselines.build_adapter({**common, "backend": "clip", "feature_dim": 6}).eval()
+    fused = baselines.build_adapter({
+        **common, "backend": "f3-clip", "feature_dim": 4, "clip_feature_dim": 6,
+    }).eval()
+    fused.load_state_dict(f3_adapter.state_dict(), strict=False)
+    fused.load_state_dict(
+        {key: value for key, value in clip_adapter.state_dict().items() if key.startswith("clip_")},
+        strict=False,
+    )
+    contexts = []
+    for adapter in (f3_adapter, clip_adapter, fused):
+        adapter.cross_attention.register_forward_pre_hook(
+            lambda _, inputs: contexts.append(inputs[1].detach().clone())
+        )
+    f3 = torch.randn(1, 1, 640, 480, 4)
+    clip = torch.randn(1, 1, 49, 6)
+    mask = torch.tensor([[True]])
+    with torch.no_grad():
+        f3_adapter(f3, mask)
+        clip_adapter(clip, mask)
+        fused((f3, clip), (mask, mask))
+    torch.testing.assert_close(contexts[0], contexts[2][:, :300])
+    torch.testing.assert_close(contexts[1], contexts[2][:, 300:])
+
+
+def test_clip_uses_matching_time_windows_and_excludes_cls(tmp_path, monkeypatch):
+    from transformers import CLIPImageProcessor, CLIPVisionModel
+    from event_llm.data import load_event_stream, make_event_windows
+
+    path = tmp_path / "events.npy"
+    np.save(path, {
+        "x": np.array([3, 4, 5]), "y": np.array([63, 8, 9]),
+        "t": np.array([0, 20000, 40000]), "p": np.array([0, 1, 0]),
+    })
+    images_seen = []
+
+    class Processor:
+        def __call__(self, *, images, return_tensors):
+            images_seen.extend(images)
+            return {"pixel_values": torch.zeros(len(images), 3, 2, 2)}
+
+    class Vision(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(()))
+
+        def forward(self, *, pixel_values):
+            values = torch.arange(50, dtype=torch.float32)[None, :, None]
+            return SimpleNamespace(last_hidden_state=values.expand(len(pixel_values), 50, 4))
+
+    vision = Vision()
+    monkeypatch.setattr(CLIPImageProcessor, "from_pretrained", lambda *args, **kwargs: Processor())
+    monkeypatch.setattr(CLIPVisionModel, "from_pretrained", lambda *args, **kwargs: vision)
+    extractor = baselines.CLIPFeatureExtractor(torch.device("cpu"), "test", 20, 3, 24)
+    features, mask = extractor.extract(path)
+    expected = make_event_windows(load_event_stream(path), 20, 3, sensor_size=(640, 480))
+    assert mask.tolist() == [window.has_events for window in expected] == [True, True, True]
+    assert features.shape == (3, 49, 4) and features[0, 0, 0] == 1
+    assert all(image.shape == (480, 640, 3) for image in images_seen)
+    assert images_seen[0][63, 3].tolist() == [0, 0, 255]
+    assert images_seen[1][8, 4].tolist() == [255, 0, 0]
+    assert images_seen[2][9, 5].tolist() == [0, 0, 255]
+    assert not vision.training and not vision.weight.requires_grad
 
 
 def test_cls_token_can_be_sent_to_lm_without_projecting_during_classification():

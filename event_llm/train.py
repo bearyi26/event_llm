@@ -28,7 +28,10 @@ from event_llm.data import (
     resolve_event_path,
     select_train_validation_examples,
 )
-from event_llm.baselines import build_adapter, build_extractor, load_finetuned_f3
+from event_llm.baselines import (
+    CLIPFeatureCache, F3CLIPFeatureCache, F3CLIPFeatureExtractor, build_adapter, build_extractor,
+    load_finetuned_f3,
+)
 from event_llm.models import (
     DEFAULT_F3_MODEL,
     DEFAULT_LM_MODEL,
@@ -38,6 +41,8 @@ from event_llm.models import (
     GroundedEventAdapter,
     NemotronLanguageModel,
     ResamplerEventAdapter,
+    move_feature_tensor,
+    stack_feature_tensors,
 )
 
 
@@ -104,8 +109,8 @@ def _batch_loss(
 ) -> torch.Tensor:
     get_many = getattr(feature_cache, "get_many", None)
     items = get_many(examples) if get_many is not None else [feature_cache.get(example) for example in examples]
-    features = torch.stack([item[0] for item in items])
-    masks = torch.stack([item[1] for item in items])
+    features = stack_feature_tensors([item[0] for item in items])
+    masks = stack_feature_tensors([item[1] for item in items])
     questions = [example.question for example in examples]
     answers = [example.answer for example in examples]
     event_encoding = None
@@ -118,7 +123,8 @@ def _batch_loss(
         labeled = targets >= 0
         if labeled.any():
             embeddings, event_mask, logits = adapter.forward_with_classification(
-                features.to(language_model.device, dtype=torch.float32), masks.to(language_model.device)
+                move_feature_tensor(features, language_model.device, floating=True),
+                move_feature_tensor(masks, language_model.device),
             )
             event_encoding = (embeddings, event_mask)
             class_loss = F.cross_entropy(logits[labeled], targets[labeled], reduction="sum")
@@ -296,6 +302,33 @@ def _log_progress(
         f"rank0_gpu_reserved_gib={record['rank0_gpu_reserved_gib']}",
         flush=True,
     )
+
+
+def _precompute_clip_cache(
+    groups: list[tuple[CLIPFeatureCache, list[Example]]], batch_size: int,
+    workers: int, rank: int, world_size: int,
+) -> None:
+    seen: set[Path] = set()
+    for cache, examples in groups:
+        unique = []
+        for example in examples:
+            path = resolve_event_path(cache.data_root, example.event_data)
+            cache_path = cache._cache_path(example, path)
+            if cache_path not in seen:
+                seen.add(cache_path)
+                unique.append(example)
+        local = unique[rank::world_size]
+        if rank == 0:
+            print(f"Precomputing CLIP features: {len(unique)} unique event files.", flush=True)
+        with cache.prefetch(local, workers):
+            for start in range(0, len(local), batch_size):
+                cache.get_many(local[start:start + batch_size])
+                completed = min(start + batch_size, len(local))
+                if rank == 0 and (start == 0 or completed == len(local) or
+                                  (start // batch_size + 1) % 25 == 0):
+                    print(f"CLIP cache rank 0: {completed}/{len(local)} files", flush=True)
+        if world_size > 1:
+            dist.barrier()
 
 
 def run_training(args: Any) -> None:
@@ -728,23 +761,24 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
 
 
 def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -> None:
-    default_grounding = args.backend == "f3" and args.mode == "autoregressive"
+    fused = args.backend == "f3-clip"
+    uses_f3 = args.backend in ("f3", "f3-clip")
     if args.micro_batch_size is None:
-        args.micro_batch_size = 2 if default_grounding else 1
+        args.micro_batch_size = 1
     if args.grounding_loss_weight is None:
-        args.grounding_loss_weight = 0.2 if default_grounding else 0.0
+        args.grounding_loss_weight = 0.0
     if args.event_class_loss_weight is None:
-        args.event_class_loss_weight = 0.1 if default_grounding else 0.0
+        args.event_class_loss_weight = 0.0
     if args.adapter_variant is None:
-        args.adapter_variant = "resampler" if args.backend == "f3" else "standard"
-    if args.backend == "f3" and args.pool_size is not None and not getattr(args, "_f3_pool_size_defaulted", False):
+        args.adapter_variant = "resampler" if args.backend in ("f3", "clip", "f3-clip") else "standard"
+    if uses_f3 and args.pool_size is not None and not getattr(args, "_f3_pool_size_defaulted", False):
         raise ValueError("--pool-size does not apply to unpooled F3 features")
     if args.pool_size is None:
-        args.pool_size = 24 if args.backend == "f3" else 8
-        args._f3_pool_size_defaulted = args.backend == "f3"
+        args.pool_size = 24 if uses_f3 else 8
+        args._f3_pool_size_defaulted = uses_f3
     if args.f3_pool_mode is None:
-        args.f3_pool_mode = "none" if args.backend == "f3" else "avg"
-    if args.backend == "f3":
+        args.f3_pool_mode = "none" if uses_f3 else "avg"
+    if uses_f3:
         if args.adapter_variant != "resampler":
             raise ValueError("F3 training requires the resampler adapter")
         if args.f3_polarity_features:
@@ -752,6 +786,24 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         if args.f3_pool_mode != "none":
             raise ValueError("--f3-pool-mode does not apply to unpooled F3 features")
         args.f3_crop_sensor = True
+    if fused and (args.finetune_f3 or args.freeze_f3_epochs):
+        raise ValueError("F3-CLIP requires frozen backbones")
+    if args.precompute_clip_cache and (not fused or args.no_feature_cache):
+        raise ValueError("--precompute-clip-cache requires f3-clip and feature caching")
+    if args.backend in ("f3-clip", "clip") and args.grounding_loss_weight:
+        raise ValueError("CLIP comparison does not use grounding loss")
+    if args.backend in ("f3-clip", "clip") and args.event_class_loss_weight:
+        raise ValueError("CLIP comparison does not use classification loss")
+    if args.backend in ("f3-clip", "clip") and (
+        args.resampler_cls_token is True or args.resampler_cls_to_lm is True
+    ):
+        raise ValueError("CLIP comparison uses language queries only")
+    if args.backend in ("f3", "f3-clip", "clip") and args.resampler_queries != 128:
+        raise ValueError("F3/CLIP training requires 128 language queries")
+    if fused and args.mode != "autoregressive":
+        raise ValueError("F3-CLIP requires autoregressive language training")
+    if fused and args.init_checkpoint:
+        raise ValueError("F3-CLIP requires a fresh adapter; use --f3-checkpoint for adapted F3")
     if (args.epochs <= 0 or args.gradient_accumulation_steps <= 0
             or args.micro_batch_size <= 0 or args.log_every <= 0 or args.pool_size <= 0):
         raise ValueError("epochs, gradient accumulation, micro-batch size, log interval, and pool size must be positive")
@@ -772,11 +824,13 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         )
     if args.grounding_loss_weight and args.gradient_accumulation_steps < 2 * world_size:
         raise ValueError("Grounding loss requires at least two examples per rank in each full accumulation group")
-    if args.adapter_variant != "standard" and args.backend != "f3":
+    if args.adapter_variant != "standard" and args.backend not in ("f3", "f3-clip", "clip"):
         raise ValueError("The selected adapter variant requires the F3 backend")
+    if args.backend == "clip" and args.adapter_variant != "resampler":
+        raise ValueError("CLIP training requires the resampler adapter")
     if args.resampler_queries <= 0:
         raise ValueError("resampler-queries must be positive")
-    if args.backend != "f3" and (
+    if not uses_f3 and (
         args.f3_preserve_aspect_ratio or args.f3_polarity_features or args.f3_reverse_time
         or args.f3_center_sensor or args.f3_checkpoint or args.f3_crop_sensor or args.f3_pool_mode != "avg"
     ):
@@ -872,16 +926,16 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if args.max_windows is None:
         args.max_windows = (
             source_config["max_windows"] if args.init_checkpoint
-            else 3 if args.backend == "f3" else 5
+            else 3 if args.backend in ("f3", "f3-clip", "clip") else 5
         )
     if args.resampler_cls_token is None:
         args.resampler_cls_token = (
-            source_config.get("resampler_cls_token", False) if args.init_checkpoint else True
+            source_config.get("resampler_cls_token", False) if args.init_checkpoint else False
         )
     if args.resampler_cls_to_lm is None:
         args.resampler_cls_to_lm = (
             source_config.get("resampler_cls_to_lm", False)
-            if args.init_checkpoint else args.resampler_cls_token
+            if args.init_checkpoint else False
         )
     if args.resampler_cls_to_lm and not args.resampler_cls_token:
         raise ValueError("--resampler-cls-to-lm requires --resampler-cls-token")
@@ -901,22 +955,22 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             source_config.get("resampler_architecture", "legacy")
             if args.init_checkpoint else "spatial_downsample"
         )
-    if args.backend == "f3" and resampler_architecture != "spatial_downsample":
+    if uses_f3 and resampler_architecture != "spatial_downsample":
         raise ValueError("F3 training requires the spatial_downsample architecture and a fresh compatible checkpoint")
     reverse_time = args.f3_reverse_time
     if reverse_time is None:
         reverse_time = (
             source_config.get("f3_reverse_time", False)
-            if args.init_checkpoint and args.backend == "f3" else args.backend == "f3"
+            if args.init_checkpoint and uses_f3 else uses_f3
         )
     preserve_aspect_ratio = args.f3_preserve_aspect_ratio
     if preserve_aspect_ratio is None:
         if args.f3_center_sensor or args.f3_checkpoint:
             preserve_aspect_ratio = False
-        elif args.init_checkpoint and args.backend == "f3":
+        elif args.init_checkpoint and uses_f3:
             preserve_aspect_ratio = source_config.get("f3_preserve_aspect_ratio", False)
         else:
-            preserve_aspect_ratio = args.backend == "f3" and args.f3_model != DEFAULT_F3_MODEL
+            preserve_aspect_ratio = uses_f3 and args.f3_model != DEFAULT_F3_MODEL
     extractor_config = {
         "backend": args.backend,
         "f3_model": args.f3_model,
@@ -930,13 +984,13 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "f3_polarity_features": args.f3_polarity_features,
         "f3_crop_sensor": args.f3_crop_sensor,
         "f3_pool_mode": args.f3_pool_mode,
-        "f3_raw_features": args.backend == "f3",
-        "f3_input_size": [640, 480] if args.backend == "f3" else None,
+        "f3_raw_features": uses_f3,
+        "f3_input_size": [640, 480] if uses_f3 else None,
         "f3_reverse_time": reverse_time,
         "f3_center_sensor": args.f3_center_sensor,
         "f3_sensor_size": (
             source_config.get("f3_sensor_size") if args.init_checkpoint
-            else list(DEFAULT_F3_SENSOR_SIZE) if args.backend == "f3" else None
+            else list(DEFAULT_F3_SENSOR_SIZE) if uses_f3 else None
         ),
     }
     if args.f3_checkpoint:
@@ -959,8 +1013,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             f3_sensor_size=encoder_config.get("f3_sensor_size"),
         )
     extractor = build_extractor(extractor_config, device)
-    if isinstance(extractor, F3FeatureExtractor):
-        extractor.keep_features_on_device = True
+    if isinstance(extractor, (F3FeatureExtractor, F3CLIPFeatureExtractor)):
+        (extractor.f3 if fused else extractor).keep_features_on_device = True
     if args.f3_checkpoint:
         load_finetuned_f3(extractor, encoder_config, Path(args.f3_checkpoint))
     if args.init_checkpoint:
@@ -980,30 +1034,43 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             print("F3 fine-tuning enabled; feature caching is disabled.", flush=True)
         elif rank == 0:
             print(f"F3 frozen for {args.freeze_f3_epochs} epochs; feature caching is disabled.", flush=True)
-    cache_enabled = not args.no_feature_cache and not f3_finetuned and args.backend != "f3"
-    if args.backend == "f3" and not args.finetune_f3 and rank == 0:
+    cache_enabled = not args.no_feature_cache and not f3_finetuned and not uses_f3
+    if uses_f3 and not args.finetune_f3 and rank == 0:
         print("Raw F3 feature caching is disabled to avoid large disk usage.", flush=True)
-    feature_cache = FeatureCache(
-        extractor,
-        data_root,
-        Path(args.cache_dir),
-        enabled=cache_enabled,
-    )
+    def make_cache(root: Path):
+        if isinstance(extractor, F3CLIPFeatureExtractor):
+            return F3CLIPFeatureCache(extractor, root, Path(args.cache_dir), enabled=not args.no_feature_cache)
+        return FeatureCache(extractor, root, Path(args.cache_dir), enabled=cache_enabled)
+
+    feature_cache = make_cache(data_root)
     feature_cache.window_batch_size = args.f3_window_batch_size if not args.freeze_f3_epochs else 1
     validation_cache = feature_cache
     if args.validation_data_root:
-        validation_cache = FeatureCache(
-            extractor,
-            Path(args.validation_data_root),
-            Path(args.cache_dir),
-            enabled=cache_enabled,
-        )
+        validation_cache = make_cache(Path(args.validation_data_root))
         validation_cache.window_batch_size = feature_cache.window_batch_size
+    if args.precompute_clip_cache:
+        if not isinstance(feature_cache, F3CLIPFeatureCache) or not isinstance(
+            validation_cache, F3CLIPFeatureCache
+        ):
+            raise TypeError("CLIP precomputation requires F3-CLIP feature caches")
+        if not isinstance(feature_cache.clip_cache, CLIPFeatureCache) or not isinstance(
+            validation_cache.clip_cache, CLIPFeatureCache
+        ):
+            raise TypeError("CLIP precomputation requires CLIP feature extractors")
+        _precompute_clip_cache(
+            [(feature_cache.clip_cache, train_examples), (validation_cache.clip_cache, validation_examples)],
+            args.micro_batch_size, args.data_workers, rank, world_size,
+        )
     language_model = NemotronLanguageModel(args.lm_model, device=device)
 
     with torch.no_grad():
         first_features, _ = feature_cache.get(train_examples[0])
-    feature_dim = int(first_features.shape[-1])
+    feature_dim = int((first_features[0] if fused else first_features).shape[-1])
+    clip_feature_dim = int(first_features[1].shape[-1]) if fused else 0
+    clip_num_patches = (
+        int(first_features[1].shape[-2]) if fused
+        else int(first_features.shape[-2]) if args.backend == "clip" else 0
+    )
     del first_features
     if args.event_class_loss_weight:
         event_class_names = (
@@ -1017,12 +1084,14 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if args.event_class_loss_weight and len(event_class_names) < 2:
         raise ValueError("Event class loss requires at least two labeled training classes")
     event_class_indices = {name: index for index, name in enumerate(event_class_names)}
+    labeled = sum(event_class_id(example.event_data) in event_class_indices for example in train_examples)
     if args.event_class_loss_weight and rank == 0:
-        labeled = sum(bool(event_class_id(example.event_data)) for example in train_examples)
         print(f"Event class supervision: {labeled}/{len(train_examples)} examples, "
               f"{len(event_class_names)} classes", flush=True)
     adapter_config = {
         "feature_dim": feature_dim,
+        "clip_feature_dim": clip_feature_dim,
+        "clip_num_patches": clip_num_patches,
         "lm_hidden_size": language_model.hidden_size,
         "max_windows": args.max_windows,
         "pool_size": args.pool_size,
@@ -1057,9 +1126,22 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             Path(args.init_checkpoint),
             hashlib.sha256(test_file.read_bytes()).hexdigest(),
         )
-    f3_model = extractor.model if (f3_finetuned or f3_adapted) and isinstance(extractor, F3FeatureExtractor) else None
+    f3_model = extractor.model if (f3_finetuned or f3_adapted) and isinstance(
+        extractor, (F3FeatureExtractor, F3CLIPFeatureExtractor)
+    ) else None
     f3_parameters = [p for p in f3_model.parameters() if p.requires_grad] if args.finetune_f3 else []
     trainable_parameters = list(adapter.parameters()) + f3_parameters
+    trainable_parameter_count = sum(parameter.numel() for parameter in trainable_parameters)
+    if isinstance(adapter, ResamplerEventAdapter):
+        f3_tokens = math.prod(adapter.grid_size) if adapter.has_f3 else 0
+        clip_tokens = adapter.clip_num_patches if adapter.clip_projection is not None else 0
+        input_tokens_per_window = {"f3": f3_tokens, "clip": clip_tokens, "total": f3_tokens + clip_tokens}
+    else:
+        input_tokens_per_window = None
+    if rank == 0:
+        print(f"Trainable parameters: {trainable_parameter_count:,}; "
+              f"input tokens per window: {input_tokens_per_window}; "
+              f"maximum windows: {args.max_windows}", flush=True)
     if world_size > 1:
         for parameter in trainable_parameters:
             dist.broadcast(parameter.data, src=0)
@@ -1084,6 +1166,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "micro_batch_size": args.micro_batch_size,
         "data_workers": args.data_workers,
+        "precompute_clip_cache": args.precompute_clip_cache,
         "learning_rate": args.learning_rate,
         "finetune_f3": args.finetune_f3,
         "freeze_f3_epochs": args.freeze_f3_epochs,
@@ -1101,6 +1184,11 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "max_grad_norm": args.max_grad_norm,
         "mode": args.mode,
         "world_size": world_size,
+        "trainable_parameter_count": trainable_parameter_count,
+        "input_tokens_per_window": input_tokens_per_window,
+        "max_input_tokens": (
+            input_tokens_per_window["total"] * args.max_windows if input_tokens_per_window else None
+        ),
         "test_sha256": hashlib.sha256(test_file.read_bytes()).hexdigest(),
         "train_ids_sha256": hashlib.sha256(
             json.dumps([example.id for example in train_examples]).encode("utf-8")
@@ -1128,6 +1216,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 if rank == 0:
                     print(f"Epoch {epoch}: F3 unfrozen; joint training started.", flush=True)
             epoch_started = time.perf_counter()
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
             adapter.train()
             shuffled = list(train_examples)
             random.Random(args.seed + epoch).shuffle(shuffled)
@@ -1180,6 +1270,15 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                     )
 
             prefetch_context.close()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            train_elapsed = time.perf_counter() - epoch_started
+            train_peak_allocated = (
+                torch.cuda.max_memory_allocated(device) / 1024**3 if device.type == "cuda" else None
+            )
+            train_peak_reserved = (
+                torch.cuda.max_memory_reserved(device) / 1024**3 if device.type == "cuda" else None
+            )
             validation_loss: float | None = None
             if validation_examples:
                 adapter.eval()
@@ -1227,6 +1326,10 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 "train_loss": mean_train_loss,
                 "validation_loss": validation_loss,
                 "elapsed_seconds": elapsed,
+                "training_seconds": train_elapsed,
+                "training_examples_per_second": len(train_examples) / train_elapsed,
+                "rank0_train_peak_allocated_gib": train_peak_allocated,
+                "rank0_train_peak_reserved_gib": train_peak_reserved,
             }
             if rank == 0:
                 assert metrics_handle is not None
@@ -1235,7 +1338,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 print(
                     f"epoch={epoch} train_loss={mean_train_loss:.4f} "
                     f"validation_loss={validation_loss if validation_loss is not None else 'n/a'} "
-                    f"seconds={elapsed:.1f}"
+                    f"seconds={elapsed:.1f} train_examples_per_second={record['training_examples_per_second']:.3f} "
+                    f"rank0_train_peak_allocated_gib={train_peak_allocated}"
                 )
 
             is_best = validation_loss is None or validation_loss < best_validation_loss

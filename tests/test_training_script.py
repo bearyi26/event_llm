@@ -51,3 +51,33 @@ def test_two_stage_script_runs_in_order_and_stops_safely(tmp_path, failure):
     assert stage1.epochs == stage2.epochs == 15
     assert stage1.save_every_epoch and stage2.save_every_epoch
     assert stage1.visualize_every_epoch and stage2.visualize_every_epoch
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_f3_clip_script_runs_one_stage_and_refuses_existing_output(tmp_path, existing):
+    root = tmp_path / "repo"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "scripts" / "train_f3_clip.sh"
+    script = scripts / source.name
+    shutil.copyfile(source, script)
+    torchrun = root / ".venv" / "bin" / "torchrun"
+    torchrun.parent.mkdir(parents=True)
+    torchrun.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$TEST_LOG\"\n")
+    torchrun.chmod(0o755)
+    if existing:
+        (root / "runs" / "f3_clip_instruction").mkdir(parents=True)
+    log = tmp_path / "commands"
+    result = subprocess.run(
+        ["bash", str(script)], cwd=tmp_path, env={**os.environ, "TEST_LOG": str(log)},
+        capture_output=True, text=True,
+    )
+    if existing:
+        assert result.returncode != 0 and not log.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1
+    args = _build_parser().parse_args(shlex.split(lines[0])[4:])
+    assert args.command == "train" and args.backend == "f3-clip"
+    assert not args.finetune_f3 and not args.init_checkpoint

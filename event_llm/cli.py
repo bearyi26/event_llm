@@ -130,12 +130,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument("--epochs", type=int, default=1)
     train.add_argument("--mode", choices=("autoregressive", "diffusion"), default="autoregressive")
-    train.add_argument("--backend", choices=("f3", "clip", "voxel"), default="f3")
-    train.add_argument("--clip-model", default="openai/clip-vit-large-patch14-336")
+    train.add_argument("--backend", choices=("f3", "f3-clip", "clip", "voxel"), default="f3")
+    train.add_argument("--clip-model", default="openai/clip-vit-base-patch32")
     train.add_argument("--gradient-accumulation-steps", type=int, default=8)
     train.add_argument(
         "--micro-batch-size", type=int, default=None,
-        help="Maximum examples per GPU forward pass (default 2 for autoregressive F3, otherwise 1)",
+        help="Maximum examples per GPU forward pass (default 1)",
     )
     train.add_argument(
         "--log-every", type=int, default=25,
@@ -170,7 +170,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument(
         "--data-workers", type=int, default=2,
-        help="CPU threads per rank prefetching F3 event files and windows; 0 disables prefetch",
+        help="CPU prefetch threads per rank for F3 and fused CLIP; 0 disables prefetch",
+    )
+    train.add_argument(
+        "--precompute-clip-cache", action="store_true",
+        help="Populate the selected F3-CLIP train and validation caches before training",
     )
     train.add_argument("--f3-checkpoint", default=None, help="F3-only pilot checkpoint; trains a fresh adapter")
     train.add_argument(
@@ -190,26 +194,27 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--window-ms", type=int, default=20)
     train.add_argument(
         "--max-windows", type=int, default=None,
-        help="Maximum event windows (default: 3 for fresh F3 runs, 5 for other backends)",
+        help="Maximum event windows (default: 3 for F3/CLIP runs, 5 for voxel)",
     )
     train.add_argument("--pool-size", type=int, default=None, help="Grid size for non-F3 backends (default: 8)")
     train.add_argument("--adapter-hidden-size", type=int, default=512)
     train.add_argument("--attention-heads", type=int, default=8)
     train.add_argument("--transformer-layers", type=int, default=2)
     train.add_argument("--adapter-variant", choices=("standard", "grounded", "resampler"), default=None,
-                       help="F3 training requires the resampler")
-    train.add_argument("--resampler-queries", type=int, default=128)
+                       help="F3 and CLIP training require the resampler")
+    train.add_argument("--resampler-queries", type=int, default=128,
+                       help="Number of language queries (F3 and CLIP training require 128)")
     train.add_argument(
         "--resampler-architecture", choices=("legacy", "conv_mlp", "spatial_downsample"), default=None,
         help="F3 resampler architecture (new runs require spatial_downsample)",
     )
     train.add_argument(
         "--resampler-cls-token", action=argparse.BooleanOptionalAction, default=None,
-        help="Add a dedicated shared CLS query for classification (default on fresh F3 runs)",
+        help="Add a dedicated shared CLS query for classification (default off)",
     )
     train.add_argument(
         "--resampler-cls-to-lm", action=argparse.BooleanOptionalAction, default=None,
-        help="Send CLS to the language model (fresh CLS runs: enabled; warm starts: saved setting)",
+        help="Send CLS to the language model (default off)",
     )
     train.add_argument("--init-checkpoint", default=None, help="Initialize adapter weights from a checkpoint")
     train.add_argument(
@@ -218,12 +223,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument(
         "--grounding-loss-weight", type=float, default=None,
-        help="Ranking-loss weight (default 0.2 for autoregressive F3, otherwise 0; set 0 to disable)",
+        help="Ranking-loss weight (default 0)",
     )
     train.add_argument("--grounding-margin", type=float, default=0.2)
     train.add_argument(
         "--event-class-loss-weight", type=float, default=None,
-        help="Weak filename-derived class loss weight (default 0.1 for autoregressive F3, otherwise 0)",
+        help="Weak class loss weight (default 0)",
     )
     train.add_argument("--cache-dir", default="cache/f3")
     train.add_argument("--no-feature-cache", action="store_true")

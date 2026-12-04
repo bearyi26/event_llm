@@ -10,7 +10,9 @@ from pathlib import Path
 
 import torch
 
-from event_llm.baselines import build_adapter, build_extractor, load_finetuned_f3
+from event_llm.baselines import (
+    F3CLIPFeatureCache, F3CLIPFeatureExtractor, build_adapter, build_extractor, load_finetuned_f3,
+)
 from event_llm.data import (
     event_class_id,
     load_eventgpt_examples,
@@ -18,7 +20,8 @@ from event_llm.data import (
     select_train_validation_examples,
 )
 from event_llm.models import (
-    FeatureCache, GroundedEventAdapter, NemotronLanguageModel, ResamplerEventAdapter,
+    FeatureCache, FeatureTensor, GroundedEventAdapter, NemotronLanguageModel, ResamplerEventAdapter,
+    move_feature_tensor,
 )
 
 
@@ -33,16 +36,57 @@ def _token_f1(prediction: str, reference: str) -> float:
 
 def _class_correct(
     adapter: torch.nn.Module, indices: dict[str, int], event_data: str,
-    features: torch.Tensor, mask: torch.Tensor, device: torch.device,
+    features: FeatureTensor, mask: FeatureTensor, device: torch.device,
 ) -> tuple[bool, bool] | None:
     target = indices.get(event_class_id(event_data))
     if target is None:
         return None
     if not isinstance(adapter, (GroundedEventAdapter, ResamplerEventAdapter)):
         raise ValueError("Checkpoint has event classes but no event classifier")
-    logits = adapter.classify(features.unsqueeze(0).to(device), mask.unsqueeze(0).to(device))[0]
+    logits = adapter.classify(
+        move_feature_tensor(features, device, floating=True, batch=True),
+        move_feature_tensor(mask, device, batch=True),
+    )[0]
     top = logits.topk(min(5, logits.numel())).indices.tolist()
     return target == top[0], target in top
+
+
+def _zero_features(features: FeatureTensor) -> FeatureTensor:
+    if isinstance(features, tuple):
+        return torch.zeros_like(features[0]), torch.zeros_like(features[1])
+    return torch.zeros_like(features)
+
+
+def _shuffle_windows(
+    features: FeatureTensor, mask: FeatureTensor,
+) -> tuple[FeatureTensor, FeatureTensor, list[int]] | None:
+    if isinstance(features, tuple) != isinstance(mask, tuple):
+        raise ValueError("Features and window masks must have matching structures")
+    feature_parts = features if isinstance(features, tuple) else (features,)
+    mask_parts = mask if isinstance(mask, tuple) else (mask,)
+    windows = mask_parts[0].numel()
+    if any(part.ndim != 1 or part.numel() != windows for part in mask_parts):
+        raise ValueError("Window masks must be one-dimensional and have matching lengths")
+    if any(part.ndim == 0 or part.shape[0] != windows for part in feature_parts):
+        raise ValueError("Feature windows must match their masks")
+    valid = torch.stack([part.detach().to(device="cpu", dtype=torch.bool) for part in mask_parts]).any(dim=0)
+    indices = valid.nonzero(as_tuple=True)[0]
+    if indices.numel() < 2:
+        return None
+    permutation = torch.arange(windows)
+    permutation[indices] = indices.roll(1)
+
+    def reorder(part: torch.Tensor) -> torch.Tensor:
+        return part.index_select(0, permutation.to(part.device))
+
+    if isinstance(features, tuple) and isinstance(mask, tuple):
+        shuffled_features: FeatureTensor = (reorder(features[0]), reorder(features[1]))
+        shuffled_mask: FeatureTensor = (reorder(mask[0]), reorder(mask[1]))
+    else:
+        assert isinstance(features, torch.Tensor) and isinstance(mask, torch.Tensor)
+        shuffled_features = reorder(features)
+        shuffled_mask = reorder(mask)
+    return shuffled_features, shuffled_mask, permutation.tolist()
 
 
 def run(args: argparse.Namespace) -> None:
@@ -50,8 +94,9 @@ def run(args: argparse.Namespace) -> None:
     test_file = Path(args.test_jsonl)
     checkpoint = Path(args.checkpoint)
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
-    if config.get("backend", "f3") != "f3" or config.get("mode", "autoregressive") != "autoregressive":
-        raise ValueError("Grounding validation currently supports autoregressive F3 checkpoints")
+    backend = config.get("backend", "f3")
+    if backend not in ("f3", "clip", "f3-clip") or config.get("mode", "autoregressive") != "autoregressive":
+        raise ValueError("Grounding validation supports autoregressive F3, CLIP, and F3-CLIP checkpoints")
     if hashlib.sha256(test_file.read_bytes()).hexdigest() != config["test_sha256"]:
         raise ValueError("The fixed test file differs from the training checkpoint")
     examples = load_eventgpt_examples(Path(args.annotations))
@@ -76,8 +121,12 @@ def run(args: argparse.Namespace) -> None:
     device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     extractor = build_extractor(config, device)
     load_finetuned_f3(extractor, config, checkpoint)
-    cache = FeatureCache(extractor, Path(validation_root) if validation_root else root,
-                         Path(args.cache_dir), enabled=not config.get("f3_finetuned", False))
+    cache_root = Path(validation_root) if validation_root else root
+    if isinstance(extractor, F3CLIPFeatureExtractor):
+        cache = F3CLIPFeatureCache(extractor, cache_root, Path(args.cache_dir), enabled=True)
+    else:
+        cache = FeatureCache(extractor, cache_root, Path(args.cache_dir),
+                             enabled=not config.get("f3_finetuned", False))
     lm = NemotronLanguageModel(config["lm_model"], device)
     adapter = build_adapter(config).to(device)
     state = torch.load(checkpoint / "adapter.pt", map_location=device, weights_only=True)
@@ -89,7 +138,8 @@ def run(args: argparse.Namespace) -> None:
     with torch.inference_mode(), (output / "predictions.jsonl").open("w", encoding="utf-8") as out:
         for i, example in enumerate(validation):
             j = (i + 1) % len(validation)
-            while validation[j].event_data == example.event_data and j != i:
+            while (validation[j].event_data.removeprefix("event_npy/")
+                   == example.event_data.removeprefix("event_npy/") and j != i):
                 j = (j + 1) % len(validation)
             if j == i:
                 raise ValueError("Cannot swap events: all examples use the same event")
@@ -104,18 +154,38 @@ def run(args: argparse.Namespace) -> None:
                 adapter, swapped, swapped_mask, example.question, example.answer
             ).item()
             zero_loss = lm.loss(
-                adapter, torch.zeros_like(features), mask, example.question, example.answer
+                adapter, _zero_features(features), mask, example.question, example.answer
             ).item()
+            temporal = _shuffle_windows(features, mask)
+            temporal_loss = (
+                lm.loss(adapter, temporal[0], temporal[1], example.question, example.answer).item()
+                if temporal is not None else None
+            )
             row = {
                 "id": example.id, "event_data": example.event_data,
                 "swapped_event_data": validation[j].event_data,
                 "category": example.category or "validation",
                 "question": example.question, "reference": example.answer, "prediction": prediction,
                 "matched_loss": matched_loss, "swapped_loss": swapped_loss, "zero_loss": zero_loss,
+                "temporal_shuffled_loss": temporal_loss,
+                "temporal_permutation": temporal[2] if temporal is not None else None,
                 "token_f1": _token_f1(prediction, example.answer),
                 "event_embedding_rms": event_rms, "text_embedding_rms": text_rms,
                 "event_to_text_rms_ratio": event_rms / text_rms,
             }
+            if backend == "f3-clip":
+                if not (isinstance(features, tuple) and isinstance(mask, tuple)
+                        and isinstance(swapped, tuple) and isinstance(swapped_mask, tuple)):
+                    raise ValueError("F3-CLIP validation requires paired features and masks")
+                row["swapped_f3_loss"] = lm.loss(
+                    adapter, (swapped[0], features[1]), (swapped_mask[0], mask[1]),
+                    example.question, example.answer,
+                ).item()
+                row["swapped_clip_loss"] = lm.loss(
+                    adapter, (features[0], swapped[1]), (mask[0], swapped_mask[1]),
+                    example.question, example.answer,
+                ).item()
+                row["swapped_both_loss"] = swapped_loss
             if class_indices:
                 correct = _class_correct(adapter, class_indices, example.event_data, features, mask, device)
                 row["class_top1"] = correct[0] if correct is not None else None
@@ -143,6 +213,23 @@ def run(args: argparse.Namespace) -> None:
         "mean_text_embedding_rms": statistics.mean(row["text_embedding_rms"] for row in rows),
         "mean_event_to_text_rms_ratio": statistics.mean(row["event_to_text_rms_ratio"] for row in rows),
     }
+    ablations = ["temporal_shuffled"]
+    if backend == "f3-clip":
+        ablations.extend(("swapped_f3", "swapped_clip", "swapped_both"))
+    for ablation in ablations:
+        valid_rows = [row for row in rows if row[f"{ablation}_loss"] is not None]
+        metrics[f"{ablation}_examples"] = len(valid_rows)
+        metrics[f"{ablation}_loss"] = (
+            statistics.mean(row[f"{ablation}_loss"] for row in valid_rows) if valid_rows else None
+        )
+        metrics[f"{ablation}_matched_better_fraction"] = (
+            statistics.mean(row["matched_loss"] < row[f"{ablation}_loss"] for row in valid_rows)
+            if valid_rows else None
+        )
+        metrics[f"median_{ablation}_minus_matched_loss"] = (
+            statistics.median(row[f"{ablation}_loss"] - row["matched_loss"] for row in valid_rows)
+            if valid_rows else None
+        )
     if class_indices:
         classified = [row for row in rows if row["class_top1"] is not None]
         metrics["event_class_examples"] = len(classified)

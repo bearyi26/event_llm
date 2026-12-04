@@ -29,6 +29,31 @@ DEFAULT_F3_MODEL = "640x480x20_patchff_ds1_small"
 VGA_F3_CHECKPOINT = "https://richeek-penn.s3.amazonaws.com/prolev/ff/patchff_fulldsec_small_20ms.pth"
 DEFAULT_LM_MODEL = "nvidia/Nemotron-Labs-Diffusion-3B"
 PreparedWindows = list[tuple[int, np.ndarray, tuple[float, float, float, float] | None]]
+FeatureTensor = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+def stack_feature_tensors(values: list[FeatureTensor]) -> FeatureTensor:
+    if isinstance(values[0], tuple):
+        first, second = [], []
+        for value in values:
+            if not isinstance(value, tuple) or len(value) != 2:
+                raise ValueError("Inconsistent feature structures in batch")
+            first.append(value[0])
+            second.append(value[1])
+        return torch.stack(first), torch.stack(second)
+    if not all(isinstance(value, torch.Tensor) for value in values):
+        raise ValueError("Inconsistent feature structures in batch")
+    return torch.stack(values)
+
+
+def move_feature_tensor(value: FeatureTensor, device: torch.device, *, floating: bool = False,
+                        batch: bool = False) -> FeatureTensor:
+    def move(tensor: torch.Tensor) -> torch.Tensor:
+        if batch:
+            tensor = tensor.unsqueeze(0)
+        return tensor.to(device, dtype=torch.float32 if floating else None)
+
+    return (move(value[0]), move(value[1])) if isinstance(value, tuple) else move(value)
 
 
 class FeatureExtractor(Protocol):
@@ -37,7 +62,7 @@ class FeatureExtractor(Protocol):
     max_windows: int
     pool_size: int
 
-    def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]: ...
+    def extract(self, event_file: Path) -> tuple[FeatureTensor, FeatureTensor]: ...
 
 
 def f3_batched_spatial_features(
@@ -447,7 +472,7 @@ class FeatureCache:
             self.extractor.model_name,
             str(self.extractor.window_ms),
             str(self.extractor.max_windows),
-            str(self.extractor.pool_size),
+            str(getattr(self.extractor, "cache_pool_size", self.extractor.pool_size)),
             str(stat.st_size),
             str(stat.st_mtime_ns),
         ]
@@ -475,7 +500,7 @@ class FeatureCache:
         digest = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()
         return self.cache_dir / f"{digest}.pt"
 
-    def get(self, example: Example) -> tuple[torch.Tensor, torch.Tensor]:
+    def get(self, example: Example) -> tuple[FeatureTensor, FeatureTensor]:
         event_file = resolve_event_path(self.data_root, example.event_data)
         if not event_file.is_file():
             raise FileNotFoundError(f"Event data is missing: {event_file}")
@@ -498,7 +523,7 @@ class FeatureCache:
             os.replace(temporary_file, cache_file)
         return features, window_mask
 
-    def get_many(self, examples: list[Example]) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    def get_many(self, examples: list[Example]) -> list[tuple[FeatureTensor, FeatureTensor]]:
         if self.window_batch_size == 1 or not isinstance(self.extractor, F3FeatureExtractor):
             return [self.get(example) for example in examples]
         if self.enabled or not self.extractor.trainable:
@@ -617,6 +642,8 @@ class ResamplerEventAdapter(nn.Module):
         cls_to_lm: bool = False,
         input_size: tuple[int, int] | None = None,
         gradient_checkpointing: bool = False,
+        clip_feature_dim: int = 0,
+        clip_num_patches: int = 49,
     ) -> None:
         super().__init__()
         if num_queries <= 0 or transformer_layers <= 0:
@@ -639,39 +666,61 @@ class ResamplerEventAdapter(nn.Module):
         self.cls_token = cls_token
         self.cls_to_lm = cls_to_lm
         self.gradient_checkpointing = gradient_checkpointing
+        self.has_f3 = feature_dim > 0
+        if not self.has_f3 and not clip_feature_dim:
+            raise ValueError("Resampler requires F3 or CLIP features")
+        if clip_feature_dim and clip_num_patches <= 0:
+            raise ValueError("CLIP patch count must be positive")
+        self.clip_num_patches = clip_num_patches
+        self.clip_projection = (
+            nn.Linear(clip_feature_dim, adapter_hidden_size) if clip_feature_dim else None
+        )
+        self.clip_norm = nn.LayerNorm(adapter_hidden_size) if clip_feature_dim else None
+        self.clip_spatial_embedding = (
+            nn.Parameter(torch.empty(1, clip_num_patches, adapter_hidden_size))
+            if clip_feature_dim else None
+        )
+        self.clip_window_embedding = nn.Embedding(max_windows, adapter_hidden_size) if clip_feature_dim else None
+        self.clip_type_embedding = nn.Parameter(torch.zeros(1, 1, adapter_hidden_size)) if clip_feature_dim else None
         if architecture == "spatial_downsample":
-            if input_size != (640, 480):
+            if self.has_f3 and input_size != (640, 480):
                 raise ValueError("Spatial downsampling requires 640x480 F3 features")
             self.input_size = input_size
-            self.grid_size = (40, 30)
+            self.grid_size = (20, 15)
         else:
             self.input_size = (pool_size, pool_size)
             self.grid_size = (pool_size, pool_size)
-        if architecture == "legacy":
+        if self.has_f3 and architecture == "legacy":
             self.input_projection = nn.Sequential(
                 nn.Linear(feature_dim, adapter_hidden_size),
                 nn.LayerNorm(adapter_hidden_size),
             )
-        else:
+        elif self.has_f3:
             self.spatial_encoder = nn.Sequential(
                 nn.Conv2d(feature_dim, 128, 4, stride=4) if architecture == "spatial_downsample"
                 else nn.Conv2d(feature_dim, 128, 3, padding=1),
                 nn.GroupNorm(8, 128),
                 nn.GELU(),
-                nn.Conv2d(128, 256, 3, stride=2 if architecture == "spatial_downsample" else 1, padding=1),
+                nn.Conv2d(128, 256, 4, stride=4) if architecture == "spatial_downsample"
+                else nn.Conv2d(128, 256, 3, padding=1),
                 nn.GroupNorm(8, 256),
                 nn.GELU(),
                 nn.Conv2d(256, adapter_hidden_size, 3, stride=2 if architecture == "spatial_downsample" else 1, padding=1),
             )
         self.spatial_embedding = nn.Parameter(
             torch.empty(1, self.grid_size[0] * self.grid_size[1], adapter_hidden_size)
-        )
-        self.window_embedding = nn.Embedding(max_windows, adapter_hidden_size)
+        ) if self.has_f3 else None
+        self.window_embedding = nn.Embedding(max_windows, adapter_hidden_size) if self.has_f3 else None
+        self.f3_norm = nn.LayerNorm(adapter_hidden_size) if self.has_f3 else None
+        self.f3_type_embedding = nn.Parameter(torch.zeros(1, 1, adapter_hidden_size)) if self.has_f3 else None
         self.queries = nn.Parameter(torch.empty(1, num_queries, adapter_hidden_size))
         self.cls_query = (
             nn.Parameter(torch.empty(1, 1, adapter_hidden_size)) if cls_token else None
         )
-        nn.init.trunc_normal_(self.spatial_embedding, std=0.02)
+        if self.spatial_embedding is not None:
+            nn.init.trunc_normal_(self.spatial_embedding, std=0.02)
+        if self.clip_spatial_embedding is not None:
+            nn.init.trunc_normal_(self.clip_spatial_embedding, std=0.02)
         nn.init.trunc_normal_(self.queries, std=0.02)
         if self.cls_query is not None:
             nn.init.trunc_normal_(self.cls_query, std=0.02)
@@ -709,29 +758,69 @@ class ResamplerEventAdapter(nn.Module):
         )
 
     def _encode(
-        self, features: torch.Tensor, window_mask: torch.Tensor,
+        self, features: FeatureTensor, window_mask: FeatureTensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if features.ndim != 5:
-            raise ValueError("features must have shape (batch, windows, width, height, channels)")
-        batch, windows, height, width, channels = features.shape
-        if (windows, height, width) != (self.max_windows, *self.input_size):
-            raise ValueError("feature tensor dimensions do not match this adapter")
-        if window_mask.shape != (batch, self.max_windows):
-            raise ValueError("window_mask must have shape (batch, max_windows)")
-        tokens_per_window = self.grid_size[0] * self.grid_size[1]
-        token_mask = window_mask.bool().repeat_interleave(tokens_per_window, dim=1)
-        if self.architecture == "legacy":
-            tokens = self.input_projection(features.reshape(batch, -1, channels).float())
+        clip_features = clip_mask = None
+        if isinstance(features, tuple) and isinstance(window_mask, tuple):
+            f3_features, clip_features = features
+            f3_mask, clip_mask = window_mask
+        elif isinstance(features, tuple) or isinstance(window_mask, tuple):
+            raise ValueError("Features and window masks must have matching structures")
+        elif self.has_f3:
+            f3_features, f3_mask = features, window_mask
         else:
-            spatial = features.reshape(batch * windows, height, width, channels).permute(0, 3, 1, 2)
-            if self.gradient_checkpointing and torch.is_grad_enabled():
-                spatial = checkpoint(self.spatial_encoder, spatial.float(), use_reentrant=False)
+            f3_features = f3_mask = None
+            clip_features, clip_mask = features, window_mask
+        if (f3_features is None) == self.has_f3:
+            raise ValueError("F3 features must match the configured resampler")
+        if (clip_features is None) != (self.clip_projection is None):
+            raise ValueError("CLIP features must match the configured resampler")
+        reference = f3_features if f3_features is not None else clip_features
+        assert reference is not None
+        batch, windows = reference.shape[:2]
+        token_parts, mask_parts = [], []
+        if f3_features is not None and f3_mask is not None:
+            if f3_features.ndim != 5:
+                raise ValueError("features must have shape (batch, windows, width, height, channels)")
+            _, _, height, width, channels = f3_features.shape
+            if (windows, height, width) != (self.max_windows, *self.input_size):
+                raise ValueError("feature tensor dimensions do not match this adapter")
+            if f3_mask.shape != (batch, self.max_windows):
+                raise ValueError("window_mask must have shape (batch, max_windows)")
+            tokens_per_window = self.grid_size[0] * self.grid_size[1]
+            if self.architecture == "legacy":
+                tokens = self.input_projection(f3_features.reshape(batch, -1, channels).float())
             else:
-                spatial = self.spatial_encoder(spatial.float())
-            tokens = spatial.permute(0, 2, 3, 1).reshape(batch, -1, self.spatial_embedding.shape[-1])
-        window_ids = torch.arange(windows, device=features.device).repeat_interleave(tokens_per_window)
-        tokens = tokens + self.window_embedding(window_ids).unsqueeze(0)
-        tokens = tokens + self.spatial_embedding.repeat(1, windows, 1)
+                spatial = f3_features.reshape(batch * windows, height, width, channels).permute(0, 3, 1, 2)
+                if self.gradient_checkpointing and torch.is_grad_enabled():
+                    spatial = checkpoint(self.spatial_encoder, spatial.float(), use_reentrant=False)
+                else:
+                    spatial = self.spatial_encoder(spatial.float())
+                tokens = spatial.permute(0, 2, 3, 1).reshape(batch, -1, spatial.shape[1])
+            assert self.f3_norm is not None and self.window_embedding is not None
+            assert self.spatial_embedding is not None and self.f3_type_embedding is not None
+            window_ids = torch.arange(windows, device=f3_features.device).repeat_interleave(tokens_per_window)
+            tokens = self.f3_norm(tokens) + self.window_embedding(window_ids).unsqueeze(0)
+            tokens = tokens + self.spatial_embedding.repeat(1, windows, 1) + self.f3_type_embedding
+            token_parts.append(tokens)
+            mask_parts.append(f3_mask.bool().repeat_interleave(tokens_per_window, dim=1))
+        if clip_features is not None and clip_mask is not None and self.clip_projection is not None:
+            if (clip_features.ndim != 4 or clip_features.shape[:2] != (batch, windows)
+                    or windows != self.max_windows or clip_mask.shape != (batch, windows)
+                    or clip_features.shape[2] != self.clip_num_patches):
+                raise ValueError("CLIP features and masks must match the batch and window dimensions")
+            assert self.clip_norm is not None and self.clip_window_embedding is not None
+            assert self.clip_spatial_embedding is not None and self.clip_type_embedding is not None
+            clip_tokens = self.clip_norm(self.clip_projection(clip_features.float()))
+            clip_tokens = clip_tokens + self.clip_window_embedding(
+                torch.arange(windows, device=clip_features.device)
+            )[None, :, None, :]
+            clip_tokens = clip_tokens + self.clip_spatial_embedding[:, None, :, :]
+            clip_tokens = clip_tokens.reshape(batch, -1, clip_tokens.shape[-1]) + self.clip_type_embedding
+            token_parts.append(clip_tokens)
+            mask_parts.append(clip_mask.bool().repeat_interleave(self.clip_num_patches, dim=1))
+        tokens = torch.cat(token_parts, dim=1)
+        token_mask = torch.cat(mask_parts, dim=1)
         tokens = self.context_norm(tokens).masked_fill(~token_mask.unsqueeze(-1), 0)
         valid = token_mask.any(dim=1)
         safe_mask = token_mask.clone()
@@ -747,7 +836,7 @@ class ResamplerEventAdapter(nn.Module):
         return latent, output_mask
 
     def forward(
-        self, features: torch.Tensor, window_mask: torch.Tensor,
+        self, features: FeatureTensor, window_mask: FeatureTensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         latent, output_mask = self._encode(features, window_mask)
         language_latent = latent[:, 1:] if self.cls_token and not self.cls_to_lm else latent
@@ -757,7 +846,7 @@ class ResamplerEventAdapter(nn.Module):
         return output, output_mask
 
     def forward_with_classification(
-        self, features: torch.Tensor, window_mask: torch.Tensor,
+        self, features: FeatureTensor, window_mask: FeatureTensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.event_classifier is None:
             raise ValueError("This adapter has no event classifier")
@@ -773,7 +862,7 @@ class ResamplerEventAdapter(nn.Module):
             logits = _classify_event_embeddings(self.event_classifier, classifier_features, output_mask)
         return output, output_mask, logits
 
-    def classify(self, features: torch.Tensor, window_mask: torch.Tensor) -> torch.Tensor:
+    def classify(self, features: FeatureTensor, window_mask: FeatureTensor) -> torch.Tensor:
         if self.event_classifier is None:
             raise ValueError("This adapter has no event classifier")
         if self.cls_token:
@@ -886,11 +975,11 @@ class NemotronLanguageModel:
 
     @torch.inference_mode()
     def embedding_rms(
-        self, adapter: nn.Module, features: torch.Tensor, window_mask: torch.Tensor, question: str,
+        self, adapter: nn.Module, features: FeatureTensor, window_mask: FeatureTensor, question: str,
     ) -> tuple[float, float]:
         event_embeddings, event_mask = adapter(
-            features.unsqueeze(0).to(self.device, dtype=torch.float32),
-            window_mask.unsqueeze(0).to(self.device),
+            move_feature_tensor(features, self.device, floating=True, batch=True),
+            move_feature_tensor(window_mask, self.device, batch=True),
         )
         valid_events = event_embeddings[event_mask.bool()]
         if valid_events.numel() == 0:
@@ -927,16 +1016,16 @@ class NemotronLanguageModel:
     def _embeddings(
         self,
         adapter: nn.Module,
-        features: torch.Tensor,
-        window_mask: torch.Tensor,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
         question: str,
         answer: str | None = None,
         event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         self._use_causal_attention()
         if event_encoding is None:
-            features = features.unsqueeze(0).to(self.device, dtype=torch.float32)
-            window_mask = window_mask.unsqueeze(0).to(self.device)
+            features = move_feature_tensor(features, self.device, floating=True, batch=True)
+            window_mask = move_feature_tensor(window_mask, self.device, batch=True)
             event_embeddings, event_mask = adapter(features, window_mask)
         else:
             event_embeddings, event_mask = event_encoding
@@ -969,8 +1058,8 @@ class NemotronLanguageModel:
     def loss(
         self,
         adapter: nn.Module,
-        features: torch.Tensor,
-        window_mask: torch.Tensor,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
         question: str,
         answer: str,
         event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -1005,8 +1094,8 @@ class NemotronLanguageModel:
     def batch_loss(
         self,
         adapter: nn.Module,
-        features: torch.Tensor,
-        window_mask: torch.Tensor,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
         questions: list[str],
         answers: list[str],
         event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -1018,29 +1107,35 @@ class NemotronLanguageModel:
     def batch_losses(
         self,
         adapter: nn.Module,
-        features: torch.Tensor,
-        window_mask: torch.Tensor,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
         questions: list[str],
         answers: list[str],
         pair_event_roll: bool = False,
         event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        if not questions or len(questions) != len(answers) or features.shape[0] != len(questions):
+        feature_batch = features[0] if isinstance(features, tuple) else features
+        mask_batch = window_mask[0] if isinstance(window_mask, tuple) else window_mask
+        if not questions or len(questions) != len(answers) or feature_batch.shape[0] != len(questions):
             raise ValueError("Batch features, questions, and answers must have the same nonzero length")
-        if window_mask.shape[0] != len(questions):
+        if mask_batch.shape[0] != len(questions):
             raise ValueError("Batch window masks must match the number of questions")
         if len(questions) == 1 and pair_event_roll:
             raise ValueError("Paired event losses require at least two examples")
         if len(questions) == 1:
             return self.loss(
-                adapter, features[0], window_mask[0], questions[0], answers[0],
+                adapter,
+                (features[0][0], features[1][0]) if isinstance(features, tuple) else features[0],
+                (window_mask[0][0], window_mask[1][0]) if isinstance(window_mask, tuple) else window_mask[0],
+                questions[0], answers[0],
                 event_encoding=event_encoding,
             ).unsqueeze(0)
 
         self._use_causal_attention()
         if event_encoding is None:
             event_embeddings, event_mask = adapter(
-                features.to(self.device, dtype=torch.float32), window_mask.to(self.device)
+                move_feature_tensor(features, self.device, floating=True),
+                move_feature_tensor(window_mask, self.device),
             )
         else:
             event_embeddings, event_mask = event_encoding
@@ -1087,8 +1182,8 @@ class NemotronLanguageModel:
     def diffusion_loss(
         self,
         adapter: nn.Module,
-        features: torch.Tensor,
-        window_mask: torch.Tensor,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
         question: str,
         answer: str,
     ) -> torch.Tensor:
@@ -1122,8 +1217,8 @@ class NemotronLanguageModel:
     def generate_diffusion(
         self,
         adapter: nn.Module,
-        features: torch.Tensor,
-        window_mask: torch.Tensor,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
         question: str,
         max_new_tokens: int = 128,
         block_size: int = 16,
@@ -1177,8 +1272,8 @@ class NemotronLanguageModel:
     def generate(
         self,
         adapter: nn.Module,
-        features: torch.Tensor,
-        window_mask: torch.Tensor,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
         question: str,
         max_new_tokens: int = 128,
     ) -> tuple[str, int, int]:

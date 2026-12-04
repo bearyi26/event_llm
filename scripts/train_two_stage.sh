@@ -18,7 +18,7 @@ done
   --imagenet-synsets /workspace/datasets/imagenet_synsets.txt \
   --imagenet-synset-names /workspace/datasets/imagenet_synset_to_lemma.txt \
   --train-limit 84652 --validation-limit 1000 \
-  --epochs 15 --freeze-f3-epochs 3 \
+  --epochs 30 --freeze-f3-epochs 4 \
   --learning-rate 1e-4 --f3-learning-rate 1e-5 \
   --micro-batch-size 4 --gradient-accumulation-steps 32 \
   --save-every-epoch --visualize-every-epoch --visualization-examples 3 \

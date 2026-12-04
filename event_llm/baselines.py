@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from itertools import tee
 from pathlib import Path
 from typing import Any
 
@@ -9,13 +15,16 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from event_llm.data import load_event_stream, make_event_windows
+from event_llm.data import (
+    DEFAULT_F3_SENSOR_SIZE, Example, load_event_stream, make_event_windows, resolve_event_path,
+)
 from event_llm.models import (
-    EventAdapter, F3FeatureExtractor, FeatureExtractor, GroundedEventAdapter, ResamplerEventAdapter,
+    EventAdapter, F3FeatureExtractor, FeatureCache, FeatureExtractor, FeatureTensor, GroundedEventAdapter,
+    ResamplerEventAdapter,
 )
 
 
-DEFAULT_CLIP_MODEL = "openai/clip-vit-large-patch14-336"
+DEFAULT_CLIP_MODEL = "openai/clip-vit-base-patch32"
 
 
 class VoxelFeatureExtractor:
@@ -78,10 +87,11 @@ class CLIPFeatureExtractor:
         from transformers import CLIPImageProcessor, CLIPVisionModel
 
         self.device = device
-        self.model_name = model_name
+        self.model_name = f"time-window-patch-tokens-v2:{model_name}"
         self.window_ms = window_ms
         self.max_windows = max_windows
         self.pool_size = pool_size
+        self.cache_pool_size = 0
         self.dtype = (
             torch.bfloat16
             if device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -91,23 +101,21 @@ class CLIPFeatureExtractor:
         self.model = CLIPVisionModel.from_pretrained(model_name, dtype=self.dtype).to(device)
         self.model.requires_grad_(False).eval()
 
-    def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
+    def prepare(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
         events = load_event_stream(event_file)
-        if (float(events["t"].max()) - float(events["t"].min())) >= 100_000:
-            raise ValueError(f"EventGPT supports streams shorter than 100 ms: {event_file}")
-        count = len(events["t"])
+        windows = make_event_windows(
+            events, self.window_ms, self.max_windows, sensor_size=DEFAULT_F3_SENSOR_SIZE,
+        )
         images = []
         valid = []
-        for i in range(self.max_windows):
-            start = i * (count // self.max_windows)
-            end = (i + 1) * (count // self.max_windows) if i < self.max_windows - 1 else count
-            if start == end:
+        width, height = DEFAULT_F3_SENSOR_SIZE
+        for window in windows:
+            if not window.has_events:
                 valid.append(False)
                 continue
-            x = events["x"][start:end].astype(np.int64)
-            y = events["y"][start:end].astype(np.int64)
-            p = events["p"][start:end]
-            width, height = int(x.max()) + 1, int(y.max()) + 1
+            x = np.rint(window.points[:, 0] * width).astype(np.int64)
+            y = np.rint(window.points[:, 1] * height).astype(np.int64)
+            p = window.points[:, 3]
             image = np.full((height, width, 3), 255, dtype=np.uint8)
             indices = y * width + x
             _, reverse_indices = np.unique(indices[::-1], return_index=True)
@@ -120,15 +128,202 @@ class CLIPFeatureExtractor:
             images.append(image)
             valid.append(True)
         inputs = self.processor(images=images, return_tensors="pt")["pixel_values"]
+        return inputs, torch.tensor(valid, dtype=torch.bool)
+
+    def extract_prepared_batch(
+        self, prepared: list[tuple[torch.Tensor, torch.Tensor]],
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        if not prepared:
+            return []
+        inputs = torch.cat([pixels for pixels, _ in prepared])
         with torch.inference_mode():
             output = self.model(pixel_values=inputs.to(self.device, dtype=self.dtype))
-            encoded = output.last_hidden_state.cpu().to(torch.float16)
-        features = torch.zeros(
-            self.max_windows, encoded.shape[1], encoded.shape[2], dtype=torch.float16
+            encoded = output.last_hidden_state[:, 1:, :].cpu().to(torch.float16)
+        results = []
+        offset = 0
+        for pixels, mask in prepared:
+            count = pixels.shape[0]
+            features = torch.zeros(
+                self.max_windows, encoded.shape[1], encoded.shape[2], dtype=torch.float16
+            )
+            features[mask] = encoded[offset:offset + count]
+            results.append((features, mask))
+            offset += count
+        return results
+
+    def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.extract_prepared_batch([self.prepare(event_file)])[0]
+
+
+class CLIPFeatureCache(FeatureCache):
+    def __init__(
+        self, extractor: CLIPFeatureExtractor, data_root: Path, cache_dir: Path,
+        enabled: bool = True,
+    ) -> None:
+        super().__init__(extractor, data_root, cache_dir, enabled)
+        self.clip_extractor = extractor
+        self._clip_pending: deque[
+            tuple[Path, Future[tuple[bool, torch.Tensor, torch.Tensor]]]
+        ] | None = None
+        self._clip_submit_next: Callable[[], None] | None = None
+
+    @staticmethod
+    def _read_cache(cache_file: Path) -> tuple[bool, torch.Tensor, torch.Tensor]:
+        payload = torch.load(cache_file, map_location="cpu", weights_only=True)
+        return True, payload["features"], payload["window_mask"]
+
+    def _load(self, example: Example, event_file: Path) -> tuple[bool, torch.Tensor, torch.Tensor]:
+        if not event_file.is_file():
+            raise FileNotFoundError(f"Event data is missing: {event_file}")
+        cache_file = self._cache_path(example, event_file) if self.enabled else None
+        if cache_file is not None and cache_file.is_file():
+            return self._read_cache(cache_file)
+        pixels, mask = self.clip_extractor.prepare(event_file)
+        return False, pixels, mask
+
+    @contextmanager
+    def prefetch(self, examples: Iterable[Example], workers: int = 2) -> Iterator[None]:
+        if workers < 0:
+            raise ValueError("Data workers must be non-negative")
+        if workers == 0:
+            yield
+            return
+        if self._clip_pending is not None:
+            raise RuntimeError("CLIP feature prefetch is already active")
+        iterator = iter(examples)
+        pending: deque[tuple[Path, Future[tuple[bool, torch.Tensor, torch.Tensor]]]] = deque()
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="clip-loader") as executor:
+            def submit_next() -> None:
+                example = next(iterator, None)
+                if example is not None:
+                    path = resolve_event_path(self.data_root, example.event_data)
+                    pending.append((path, executor.submit(self._load, example, path)))
+
+            self._clip_pending = pending
+            self._clip_submit_next = submit_next
+            try:
+                for _ in range(2 * workers):
+                    submit_next()
+                yield
+            finally:
+                for _, future in pending:
+                    future.cancel()
+                self._clip_pending = None
+                self._clip_submit_next = None
+
+    def get(self, example: Example) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.get_many([example])[0]
+
+    def get_many(self, examples: list[Example]) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        results: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(examples)
+        misses: dict[Path, tuple[Path | None, tuple[torch.Tensor, torch.Tensor], list[int]]] = {}
+        for index, example in enumerate(examples):
+            event_file = resolve_event_path(self.data_root, example.event_data)
+            if self._clip_pending is None:
+                loaded = self._load(example, event_file)
+            else:
+                if not self._clip_pending:
+                    raise RuntimeError("CLIP prefetch input exhausted before feature requests")
+                expected, future = self._clip_pending.popleft()
+                if expected != event_file:
+                    raise RuntimeError(f"CLIP prefetch order mismatch: expected {expected}, requested {event_file}")
+                loaded = future.result()
+                assert self._clip_submit_next is not None
+                self._clip_submit_next()
+            cached, features, mask = loaded
+            cache_file = self._cache_path(example, event_file) if self.enabled else None
+            if not cached and cache_file is not None and cache_file.is_file():
+                cached, features, mask = self._read_cache(cache_file)
+            if cached:
+                results[index] = (features, mask)
+                continue
+            key = cache_file if cache_file is not None else event_file
+            if key in misses:
+                misses[key][2].append(index)
+            else:
+                misses[key] = (cache_file, (features, mask), [index])
+
+        encoded = (
+            self.clip_extractor.extract_prepared_batch([entry[1] for entry in misses.values()])
+            if misses else []
         )
-        mask = torch.tensor(valid, dtype=torch.bool)
-        features[mask] = encoded
-        return features, mask
+        for (cache_file, _, indices), result in zip(misses.values(), encoded, strict=True):
+            if cache_file is not None:
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                temporary_file = cache_file.with_suffix(f".{os.getpid()}.tmp")
+                torch.save({"features": result[0], "window_mask": result[1]}, temporary_file)
+                os.replace(temporary_file, cache_file)
+            for index in indices:
+                results[index] = result
+        if any(result is None for result in results):
+            raise RuntimeError("Missing CLIP features after batched extraction")
+        return [result for result in results if result is not None]
+
+
+class F3CLIPFeatureExtractor:
+    def __init__(self, f3: F3FeatureExtractor, clip: CLIPFeatureExtractor) -> None:
+        self.f3 = f3
+        self.clip = clip
+        self.model_name = f"{f3.model_name}|clip={clip.model_name}"
+        self.window_ms = f3.window_ms
+        self.max_windows = f3.max_windows
+        self.pool_size = f3.pool_size
+
+    def __getattr__(self, name: str):
+        return getattr(self.f3, name)
+
+    def extract(self, event_file: Path) -> tuple[FeatureTensor, FeatureTensor]:
+        f3_features, f3_mask = self.f3.extract(event_file)
+        clip_features, clip_mask = self.clip.extract(event_file)
+        return (f3_features, clip_features), (f3_mask, clip_mask)
+
+
+class F3CLIPFeatureCache:
+    def __init__(
+        self, extractor: F3CLIPFeatureExtractor, data_root: Path, cache_dir: Path,
+        enabled: bool = True,
+    ) -> None:
+        self.f3_cache = FeatureCache(extractor.f3, data_root, cache_dir, enabled=False)
+        self.clip_cache = (
+            CLIPFeatureCache(extractor.clip, data_root, cache_dir, enabled=enabled)
+            if isinstance(extractor.clip, CLIPFeatureExtractor)
+            else FeatureCache(extractor.clip, data_root, cache_dir, enabled=enabled)
+        )
+
+    @property
+    def window_batch_size(self) -> int:
+        return self.f3_cache.window_batch_size
+
+    @window_batch_size.setter
+    def window_batch_size(self, value: int) -> None:
+        self.f3_cache.window_batch_size = value
+
+    @contextmanager
+    def prefetch(self, examples: Iterable[Example], workers: int = 2) -> Iterator[None]:
+        if not isinstance(self.clip_cache, CLIPFeatureCache):
+            with self.f3_cache.prefetch(examples, workers):
+                yield
+            return
+        f3_examples, clip_examples = tee(examples)
+        with ExitStack() as stack:
+            stack.enter_context(self.f3_cache.prefetch(f3_examples, workers))
+            stack.enter_context(self.clip_cache.prefetch(clip_examples, workers))
+            yield
+
+    def get(self, example: Example) -> tuple[FeatureTensor, FeatureTensor]:
+        return self.get_many([example])[0]
+
+    def get_many(self, examples: list[Example]) -> list[tuple[FeatureTensor, FeatureTensor]]:
+        f3_items = self.f3_cache.get_many(examples)
+        clip_items = self.clip_cache.get_many(examples)
+        results = []
+        for (f3, f3_mask), (clip, clip_mask) in zip(f3_items, clip_items, strict=True):
+            if not isinstance(f3, torch.Tensor) or not isinstance(clip, torch.Tensor):
+                raise TypeError("F3 and CLIP caches must contain tensors")
+            if not isinstance(f3_mask, torch.Tensor) or not isinstance(clip_mask, torch.Tensor):
+                raise TypeError("F3 and CLIP caches must contain tensor masks")
+            results.append(((f3, clip), (f3_mask, clip_mask)))
+        return results
 
 
 class CLIPAdapter(nn.Module):
@@ -162,8 +357,8 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
     window_ms = config["window_ms"]
     max_windows = config["max_windows"]
     pool_size = config["pool_size"]
-    if backend == "f3":
-        return F3FeatureExtractor(
+    if backend in ("f3", "f3-clip"):
+        f3 = F3FeatureExtractor(
             device, config["f3_model"], window_ms, max_windows, pool_size,
             preserve_aspect_ratio=config.get("f3_preserve_aspect_ratio", False),
             polarity_features=config.get("f3_polarity_features", False),
@@ -176,6 +371,10 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
             compile_model=config.get("f3_compile", False),
             gradient_checkpointing=config.get("gradient_checkpointing", False),
         )
+        if backend == "f3-clip":
+            clip = CLIPFeatureExtractor(device, config["clip_model"], window_ms, max_windows, pool_size)
+            return F3CLIPFeatureExtractor(f3, clip)
+        return f3
     if backend == "voxel":
         return VoxelFeatureExtractor(window_ms, max_windows, pool_size)
     if backend == "clip":
@@ -190,6 +389,8 @@ def load_finetuned_f3(
 ) -> None:
     if not (config.get("f3_finetuned", False) or config.get("f3_adapted", False)):
         return
+    if isinstance(extractor, F3CLIPFeatureExtractor):
+        extractor = extractor.f3
     if not isinstance(extractor, F3FeatureExtractor):
         raise ValueError("A fine-tuned F3 checkpoint requires the F3 backend")
     state_file = checkpoint / "f3.pt"
@@ -206,13 +407,21 @@ def load_finetuned_f3(
 
 def build_adapter(config: dict[str, Any]) -> nn.Module:
     backend = config.get("backend", "f3")
+    if backend == "f3-clip" and not config.get("clip_feature_dim"):
+        raise ValueError("F3-CLIP adapter requires clip_feature_dim")
     keys = (
         "feature_dim", "lm_hidden_size", "max_windows", "pool_size",
         "adapter_hidden_size", "attention_heads", "transformer_layers",
     )
     adapter_config = {key: config[key] for key in keys}
-    if backend == "f3":
+    if backend in ("f3", "f3-clip", "clip"):
         variant = config.get("adapter_variant", "standard")
+        if backend == "clip" and variant == "resampler":
+            adapter_config["feature_dim"] = 0
+        elif backend == "clip":
+            return CLIPAdapter(
+                config["feature_dim"], config["lm_hidden_size"], config["adapter_hidden_size"]
+            )
         if variant == "standard":
             return EventAdapter(**adapter_config)
         if variant == "grounded":
@@ -230,12 +439,11 @@ def build_adapter(config: dict[str, Any]) -> nn.Module:
                 cls_to_lm=config.get("resampler_cls_to_lm", False),
                 input_size=tuple(config["f3_input_size"]) if config.get("f3_input_size") else None,
                 gradient_checkpointing=config.get("gradient_checkpointing", False),
+                clip_feature_dim=(config["feature_dim"] if backend == "clip"
+                                  else config.get("clip_feature_dim", 0)),
+                clip_num_patches=config.get("clip_num_patches", 49),
             )
         raise ValueError(f"Unknown F3 adapter variant: {variant!r}")
     if backend == "voxel":
         return VoxelAdapter(**adapter_config)
-    if backend == "clip":
-        return CLIPAdapter(
-            config["feature_dim"], config["lm_hidden_size"], config["adapter_hidden_size"]
-        )
     raise ValueError(f"Unknown event encoder: {backend!r}")
