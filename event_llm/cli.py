@@ -142,6 +142,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Log progress every N optimizer updates or validation micro-batches",
     )
     train.add_argument("--learning-rate", type=float, default=1e-4)
+    train.add_argument(
+        "--lr-schedule", choices=("constant", "cosine"), default="constant",
+        help="Learning-rate schedule (default: constant)",
+    )
+    train.add_argument(
+        "--warmup-ratio", type=float, default=0.05,
+        help="Fraction of optimizer updates used for linear warmup with cosine scheduling",
+    )
+    train.add_argument(
+        "--min-lr-ratio", type=float, default=0.1,
+        help="Final learning rate as a fraction of the configured peak rate",
+    )
     train.add_argument("--max-grad-norm", type=float, default=1.0)
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--device", default=None)

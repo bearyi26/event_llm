@@ -270,6 +270,7 @@ def _log_progress(
     total: int,
     losses: list[float],
     started: float,
+    learning_rate: float | None = None,
 ) -> None:
     totals = torch.tensor([sum(losses), len(losses)], device=device, dtype=torch.float64)
     if world_size > 1:
@@ -292,6 +293,8 @@ def _log_progress(
             torch.cuda.memory_reserved(device) / 1024**3 if device.type == "cuda" else None
         ),
     }
+    if learning_rate is not None:
+        record["learning_rate"] = learning_rate
     assert handle is not None
     handle.write(json.dumps(record) + "\n")
     handle.flush()
@@ -302,6 +305,15 @@ def _log_progress(
         f"rank0_gpu_reserved_gib={record['rank0_gpu_reserved_gib']}",
         flush=True,
     )
+
+
+def _cosine_lr_factor(update: int, total_updates: int, warmup_updates: int, minimum: float) -> float:
+    if not 0 <= update < total_updates or not 0 <= warmup_updates < total_updates:
+        raise ValueError("Invalid optimizer update or warmup duration")
+    if update < warmup_updates:
+        return (update + 1) / warmup_updates
+    progress = (update - warmup_updates + 1) / (total_updates - warmup_updates)
+    return minimum + (1 - minimum) * (1 + math.cos(math.pi * progress)) / 2
 
 
 def _precompute_clip_cache(
@@ -822,6 +834,12 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("grounding margin must be finite and non-negative")
     if not math.isfinite(args.event_class_loss_weight) or args.event_class_loss_weight < 0:
         raise ValueError("event class loss weight must be finite and non-negative")
+    if not math.isfinite(args.learning_rate) or args.learning_rate < 0:
+        raise ValueError("learning rate must be finite and non-negative")
+    if not math.isfinite(args.warmup_ratio) or not 0 <= args.warmup_ratio < 1:
+        raise ValueError("warmup ratio must be finite and in [0, 1)")
+    if not math.isfinite(args.min_lr_ratio) or not 0 <= args.min_lr_ratio <= 1:
+        raise ValueError("minimum learning rate ratio must be finite and in [0, 1]")
     if args.grounding_loss_weight and (args.mode != "autoregressive" or args.micro_batch_size < 2):
         raise ValueError(
             "Grounding loss requires autoregressive mode and micro-batch-size at least 2; "
@@ -1154,6 +1172,12 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if f3_parameters:
         parameter_groups.append({"params": f3_parameters, "lr": args.f3_learning_rate})
     optimizer = torch.optim.AdamW(parameter_groups)
+    total_updates = math.ceil(len(train_examples) / args.gradient_accumulation_steps) * args.epochs
+    warmup_updates = (
+        min(total_updates - 1, max(1, round(total_updates * args.warmup_ratio)))
+        if args.warmup_ratio > 0 else 0
+    )
+    updates_completed = 0
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_file = output_dir / "train_metrics.jsonl"
     progress_file = output_dir / "progress.jsonl"
@@ -1173,6 +1197,11 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "data_workers": args.data_workers,
         "precompute_clip_cache": args.precompute_clip_cache,
         "learning_rate": args.learning_rate,
+        "lr_schedule": args.lr_schedule,
+        "warmup_ratio": args.warmup_ratio,
+        "min_lr_ratio": args.min_lr_ratio,
+        "total_optimizer_updates": total_updates,
+        "warmup_optimizer_updates": warmup_updates if args.lr_schedule == "cosine" else 0,
         "finetune_f3": args.finetune_f3,
         "freeze_f3_epochs": args.freeze_f3_epochs,
         "f3_window_batch_size": args.f3_window_batch_size,
@@ -1265,13 +1294,22 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         gradient.copy_(flattened[offset : offset + size].view_as(gradient))
                         offset += size
                 torch.nn.utils.clip_grad_norm_(trainable_parameters, args.max_grad_norm)
+                if args.lr_schedule == "cosine":
+                    factor = _cosine_lr_factor(
+                        updates_completed, total_updates, warmup_updates, args.min_lr_ratio,
+                    )
+                    optimizer.param_groups[0]["lr"] = args.learning_rate * factor
+                    if len(optimizer.param_groups) > 1:
+                        optimizer.param_groups[1]["lr"] = args.f3_learning_rate * factor
                 optimizer.step()
+                updates_completed += 1
                 completed = group_start + len(group)
                 step = group_start // args.gradient_accumulation_steps + 1
                 if step == 1 or step % args.log_every == 0 or completed == len(shuffled):
                     _log_progress(
                         progress_handle, rank, world_size, device, epoch, "train",
                         completed, len(shuffled), train_losses, epoch_started,
+                        learning_rate=optimizer.param_groups[0]["lr"],
                     )
 
             prefetch_context.close()
@@ -1333,6 +1371,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 "elapsed_seconds": elapsed,
                 "training_seconds": train_elapsed,
                 "training_examples_per_second": len(train_examples) / train_elapsed,
+                "learning_rate": optimizer.param_groups[0]["lr"],
                 "rank0_train_peak_allocated_gib": train_peak_allocated,
                 "rank0_train_peak_reserved_gib": train_peak_reserved,
             }

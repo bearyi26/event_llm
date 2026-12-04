@@ -221,7 +221,23 @@ event paths; unlabeled driving examples contribute language loss only.
 The existing loss normalizes classification by the full micro-batch size,
 including unlabeled examples. Validation and best-checkpoint selection remain
 language-loss-only. The fusion launcher enables this objective and writes to
-`runs/f3_clip_instruction_cls03_round2`, preserving the earlier runs.
+`runs/f3_clip_instruction_cls03_cosine`, preserving the earlier runs.
+
+The fusion launcher uses `--lr-schedule cosine`: the learning rate rises
+linearly over the first 5% of optimizer updates, then follows a cosine decay
+to 10% of its peak on the final update. The peak is set by `--learning-rate`;
+`--warmup-ratio` and `--min-lr-ratio` control the fractions. Updates count
+global accumulation groups, including the final partial group each epoch.
+For a nonzero warmup ratio, the warmup count is rounded to the nearest update
+and clamped to at least one and at most one fewer than the total. The first
+warmup update uses `peak / warmup_updates`, and its last uses the peak.
+With only one total update there is no warmup and that update uses the
+minimum rate; a zero warmup ratio starts directly in cosine decay.
+Per-epoch metrics record the last learning rate used, and training progress
+records it at each logging interval. Other train commands retain a constant
+learning rate unless cosine is selected. An already-running process does not
+pick up changes to the launcher. Checkpoints do not resume optimizer or
+scheduler state; an initialized checkpoint starts a fresh schedule.
 
 The F3 CNN uses kernel/stride 4/4, 4/4, and 3/2, reducing each 640×480
 field to a 20×15 grid (300 tokens). Frozen CLIP ViT-B/32 provides 49 patch

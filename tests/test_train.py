@@ -57,6 +57,55 @@ def test_batch_loss_requests_features_together_when_supported():
     assert torch.isfinite(loss)
 
 
+def test_cosine_schedule_updates_per_optimizer_step_and_logs_actual_rate(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    rates = []
+    original_step = torch.optim.AdamW.step
+
+    def step(optimizer, *args, **kwargs):
+        rates.append(optimizer.param_groups[0]["lr"])
+        return original_step(optimizer, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", step)
+    args = _args(tmp_path, "cosine")
+    args.epochs, args.lr_schedule = 2, "cosine"
+    args.learning_rate, args.warmup_ratio, args.min_lr_ratio = 0.01, 0.5, 0.1
+    train.run_training(args)
+
+    assert rates == pytest.approx([0.005, 0.01, 0.0055, 0.001])
+    output = tmp_path / "cosine"
+    progress = [json.loads(line) for line in (output / "progress.jsonl").read_text().splitlines()]
+    training = [row for row in progress if row["phase"] == "train"]
+    assert [row["learning_rate"] for row in training] == pytest.approx(rates)
+    metrics = [json.loads(line) for line in (output / "train_metrics.jsonl").read_text().splitlines()]
+    assert [row["learning_rate"] for row in metrics] == pytest.approx([0.01, 0.001])
+    config = json.loads((output / "config.json").read_text())
+    assert config["lr_schedule"] == "cosine"
+    assert config["total_optimizer_updates"] == 4 and config["warmup_optimizer_updates"] == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [("warmup_ratio", -0.1, "warmup ratio"), ("warmup_ratio", 1, "warmup ratio"),
+     ("min_lr_ratio", 1.1, "minimum learning rate ratio"), ("min_lr_ratio", float("nan"), "minimum learning rate ratio")],
+)
+def test_invalid_schedule_settings_are_rejected(tmp_path, field, value, message):
+    args = _args(tmp_path, "invalid")
+    setattr(args, field, value)
+    with pytest.raises(ValueError, match=message):
+        train.run_training(args)
+
+
+def test_cosine_schedule_handles_short_and_no_warmup():
+    assert train._cosine_lr_factor(0, 1, 0, 0.1) == pytest.approx(0.1)
+    assert train._cosine_lr_factor(0, 2, 1, 0.1) == pytest.approx(1.0)
+    assert train._cosine_lr_factor(1, 2, 1, 0.1) == pytest.approx(0.1)
+    with pytest.raises(ValueError, match="Invalid optimizer"):
+        train._cosine_lr_factor(2, 2, 1, 0.1)
+
+
 def test_clip_precompute_covers_unique_train_and_validation_cache_keys(tmp_path, monkeypatch):
     class ClipCache:
         def __init__(self):
@@ -252,7 +301,7 @@ def test_f3_window_batch_settings_are_validated(tmp_path, size, error):
         train.run_training(args)
 
 
-def _distributed_worker(rank: int, root: str) -> None:
+def _distributed_worker(rank: int, root: str, schedule: str = "constant") -> None:
     torch.set_num_threads(1)
     root_path = Path(root)
     torch.distributed.init_process_group(
@@ -260,9 +309,34 @@ def _distributed_worker(rank: int, root: str) -> None:
     )
     try:
         _configure_fakes(setattr)
-        train._run_training(_args(root_path, "distributed"), torch.device("cpu"), rank, 2)
+        args = _args(root_path, "distributed")
+        if schedule == "cosine":
+            args.epochs, args.lr_schedule, args.warmup_ratio = 2, schedule, 0.5
+            rates = []
+            original_step = torch.optim.AdamW.step
+
+            def step(optimizer, *step_args, **kwargs):
+                rates.append(optimizer.param_groups[0]["lr"])
+                return original_step(optimizer, *step_args, **kwargs)
+
+            torch.optim.AdamW.step = step
+        train._run_training(args, torch.device("cpu"), rank, 2)
+        if schedule == "cosine":
+            (root_path / f"rates-{rank}.json").write_text(json.dumps(rates))
     finally:
         torch.distributed.destroy_process_group()
+
+
+def test_cosine_schedule_uses_identical_updates_on_distributed_ranks(tmp_path):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    torch.multiprocessing.start_processes(
+        _distributed_worker, args=(str(tmp_path), "cosine"), nprocs=2, start_method="spawn",
+    )
+    expected = [0.00005, 0.0001, 0.000055, 0.00001]
+    for rank in range(2):
+        rates = json.loads((tmp_path / f"rates-{rank}.json").read_text())
+        assert rates == pytest.approx(expected)
 
 
 def test_training_logs_batched_and_uneven_progress(tmp_path: Path, monkeypatch) -> None:
@@ -666,13 +740,22 @@ def test_joint_training_updates_and_saves_f3(tmp_path: Path, monkeypatch) -> Non
 
 
 @pytest.mark.parametrize("best_phase", ["adapter", "joint"])
+@pytest.mark.parametrize("schedule", ["constant", "cosine"])
 def test_two_stage_training_freezes_then_updates_f3_and_saves_best(
-    tmp_path: Path, monkeypatch, best_phase: str,
+    tmp_path: Path, monkeypatch, best_phase: str, schedule: str,
 ) -> None:
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
     _configure_fakes(monkeypatch.setattr)
     observed = []
+    rates = []
+    original_step = torch.optim.AdamW.step
+
+    def step(optimizer, *args, **kwargs):
+        rates.append([group["lr"] for group in optimizer.param_groups])
+        return original_step(optimizer, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", step)
 
     class Extractor:
         def __init__(self):
@@ -708,8 +791,13 @@ def test_two_stage_training_freezes_then_updates_f3_and_saves_best(
     args = _args(tmp_path, "staged")
     args.finetune_f3, args.freeze_f3_epochs, args.epochs = True, 1, 2
     args.f3_learning_rate = 0.1
+    args.lr_schedule, args.warmup_ratio = schedule, 0.5
     train.run_training(args)
 
+    assert [len(group) for group in rates] == [1, 1, 2, 2]
+    factors = [0.5, 1.0, 0.55, 0.1] if schedule == "cosine" else [1.0] * 4
+    assert [group[0] for group in rates] == pytest.approx([args.learning_rate * f for f in factors])
+    assert [group[1] for group in rates[2:]] == pytest.approx([0.1 * f for f in factors[2:]])
     frozen = [weight for phase, _, weight in observed if phase == "adapter"]
     joint = [weight for phase, _, weight in observed if phase == "joint"]
     assert frozen and all(weight == 1 for weight in frozen)
