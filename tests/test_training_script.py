@@ -66,7 +66,7 @@ def test_f3_clip_script_runs_one_stage_and_refuses_existing_output(tmp_path, exi
     torchrun.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$TEST_LOG\"\n")
     torchrun.chmod(0o755)
     if existing:
-        (root / "runs" / "f3_clip_instruction").mkdir(parents=True)
+        (root / "runs" / "f3_clip_instruction_cls03_round2").mkdir(parents=True)
     log = tmp_path / "commands"
     result = subprocess.run(
         ["bash", str(script)], cwd=tmp_path, env={**os.environ, "TEST_LOG": str(log)},
@@ -81,3 +81,5 @@ def test_f3_clip_script_runs_one_stage_and_refuses_existing_output(tmp_path, exi
     args = _build_parser().parse_args(shlex.split(lines[0])[4:])
     assert args.command == "train" and args.backend == "f3-clip"
     assert not args.finetune_f3 and not args.init_checkpoint
+    assert args.event_class_loss_weight == 0.3 and args.resampler_cls_token
+    assert args.grounding_loss_weight == 0

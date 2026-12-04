@@ -1121,8 +1121,13 @@ def test_fused_batch_loss_combines_language_and_classification():
     assert adapter.output_projection[1].weight.grad.abs().sum() > 0
 
 
-@pytest.mark.parametrize("backend", ["f3", "clip", "f3-clip"])
-def test_comparison_training_saves_reloadable_single_stage_checkpoint(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize(
+    ("backend", "classification_weight"),
+    [("f3", 0.0), ("clip", 0.0), ("f3-clip", 0.0), ("f3-clip", 0.3)],
+)
+def test_comparison_training_saves_reloadable_single_stage_checkpoint(
+    tmp_path, monkeypatch, backend, classification_weight,
+):
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
     real_build_adapter = train.build_adapter
@@ -1172,16 +1177,19 @@ def test_comparison_training_saves_reloadable_single_stage_checkpoint(tmp_path, 
     args = _args(tmp_path, "fused")
     args.backend = backend
     args.grounding_loss_weight = None
-    args.event_class_loss_weight = None
+    args.event_class_loss_weight = classification_weight
     args.max_windows = 1
     args.adapter_hidden_size, args.attention_heads, args.transformer_layers = 8, 2, 1
     train.run_training(args)
     output = tmp_path / "fused"
     config = json.loads((output / "config.json").read_text())
-    assert config["event_class_names"] == []
-    assert config["event_class_loss_weight"] == 0
+    assert config["event_class_names"] == (
+        ["n00000000", "n00000001"] if classification_weight else []
+    )
+    assert config["event_class_loss_weight"] == classification_weight
     assert config["grounding_loss_weight"] == 0
-    assert not config["resampler_cls_token"] and not config["resampler_cls_to_lm"]
+    assert config["resampler_cls_token"] == bool(classification_weight)
+    assert not config["resampler_cls_to_lm"]
     assert config["resampler_queries"] == 128
     assert config["clip_num_patches"] == (49 if backend != "f3" else 0)
     assert not config["finetune_f3"]
@@ -1202,7 +1210,8 @@ def test_comparison_training_saves_reloadable_single_stage_checkpoint(tmp_path, 
     [
         (["--finetune-f3"], "requires frozen backbones"),
         (["--grounding-loss-weight", "0.2"], "does not use grounding"),
-        (["--event-class-loss-weight", "0.2"], "does not use classification"),
+        (["--event-class-loss-weight", "0.3", "--no-resampler-cls-token"], "dedicated CLS query"),
+        (["--event-class-loss-weight", "0.3", "--resampler-cls-to-lm"], "dedicated CLS query"),
         (["--resampler-cls-to-lm"], "language queries only"),
         (["--resampler-queries", "10"], "requires 128 language queries"),
     ],
@@ -1213,7 +1222,7 @@ def test_fused_training_rejects_incompatible_settings(tmp_path, options, error):
     args.event_class_loss_weight = None
     extra = _build_parser().parse_args(["train", "--backend", "f3-clip", *options])
     for option in ("finetune_f3", "grounding_loss_weight", "event_class_loss_weight",
-                   "resampler_cls_to_lm", "resampler_queries"):
+                   "resampler_cls_token", "resampler_cls_to_lm", "resampler_queries"):
         value = getattr(extra, option)
         if value is not None:
             setattr(args, option, value)

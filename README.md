@@ -213,6 +213,16 @@ autoregressive language NLL only, with no classification, CLS query, or
 grounding loss. All three use the same 128-query resampler and language
 projection. Run each with the same split, seed, window count and budget.
 
+For fused training, `--event-class-loss-weight 0.3` enables the optional
+auxiliary classifier with a dedicated CLS query plus 128 language queries.
+The CLS query is excluded from Nemotron's input; both objectives train in one
+stage with frozen encoders. Classification uses ImageNet synset labels from
+event paths; unlabeled driving examples contribute language loss only.
+The existing loss normalizes classification by the full micro-batch size,
+including unlabeled examples. Validation and best-checkpoint selection remain
+language-loss-only. The fusion launcher enables this objective and writes to
+`runs/f3_clip_instruction_cls03_round2`, preserving the earlier runs.
+
 The F3 CNN uses kernel/stride 4/4, 4/4, and 3/2, reducing each 640×480
 field to a 20×15 grid (300 tokens). Frozen CLIP ViT-B/32 provides 49 patch
 tokens per 224×224 event image; its CLS token is excluded. Both branches use
