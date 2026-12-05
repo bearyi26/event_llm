@@ -16,7 +16,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from event_llm.data import (
-    DEFAULT_F3_SENSOR_SIZE, Example, load_event_stream, make_event_windows, resolve_event_path,
+    DEFAULT_F3_SENSOR_SIZE, Example, event_sensor_size, load_event_stream, make_event_windows,
+    resolve_event_path,
 )
 from event_llm.models import (
     EventAdapter, F3FeatureExtractor, FeatureCache, FeatureExtractor, FeatureTensor, GroundedEventAdapter,
@@ -50,6 +51,81 @@ class VoxelFeatureExtractor:
             channels = bins * 2 + points[:, 3].astype(np.int64)
             np.add.at(voxels[i], (y, x, channels), 1)
         return torch.from_numpy(np.log1p(voxels)), mask
+
+
+class EventVoxelExtractor:
+    """Unsigned raw event voxels in the F3 field layout: (windows, 640, 480, time_bins) log1p counts.
+
+    Windows match ``make_event_windows``: window ``k`` covers ``[t0 + k*W, t0 + (k+1)*W)`` with
+    ``t0`` the first timestamp. Within a window, bin ``b`` covers the start-inclusive interval
+    ``[start + b*W/B, start + (b+1)*W/B)``, computed from raw float64 microseconds (20 bins of
+    20 ms = 1 ms). F3's reverse-time encoding instead floors ``(window_end - t)`` to 1 ms, so its
+    buckets are end-inclusive; the resolution matches but bucket edges are not identical.
+    Polarity is ignored, so positive and negative events add instead of cancelling.
+    CPU workers compute sparse cell indices; the dense grid is built on ``device`` like F3 fields.
+    """
+
+    supports_prefetch = True
+    grid_size = DEFAULT_F3_SENSOR_SIZE
+    bin_convention = "forward-start-inclusive-float64-us-v1"
+
+    def __init__(
+        self, device: torch.device, window_ms: int, max_windows: int, pool_size: int,
+        time_bins: int = 20,
+    ) -> None:
+        if time_bins <= 0:
+            raise ValueError("Event voxel time bins must be positive")
+        self.device = device
+        self.window_ms = window_ms
+        self.max_windows = max_windows
+        self.pool_size = pool_size
+        self.time_bins = time_bins
+        self.channels = time_bins
+        width, height = self.grid_size
+        self.model_name = (
+            f"event-voxel-{width}x{height}-{time_bins}bins-unsigned-log1p-{self.bin_convention}"
+        )
+
+    def _prepare_windows(self, event_file: Path) -> list[np.ndarray | None]:
+        events = load_event_stream(event_file)
+        width, height = event_sensor_size(events, self.grid_size)
+        times = events["t"].astype(np.float64)
+        relative = times - times.min()
+        window_us = float(self.window_ms * 1000)
+        window = np.floor(relative / window_us).astype(np.int64)
+        if window.max() >= self.max_windows:
+            span_ms = (relative.max() + 1) / 1000
+            raise ValueError(
+                f"Event stream spans {span_ms:.1f} ms, exceeding the "
+                f"{self.max_windows * self.window_ms} ms configured maximum"
+            )
+        offset = relative - window * window_us
+        bins = np.minimum(np.floor(offset * self.time_bins / window_us).astype(np.int64), self.time_bins - 1)
+        x = events["x"].astype(np.int64)
+        y = events["y"].astype(np.int64)
+        flat = (x * height + y) * self.channels + bins
+        return [
+            flat[window == index] if np.any(window == index) else None
+            for index in range(self.max_windows)
+        ]
+
+    def extract_prepared(self, prepared: list[np.ndarray | None]) -> tuple[torch.Tensor, torch.Tensor]:
+        width, height = self.grid_size
+        cells = width * height * self.channels
+        features = torch.zeros(self.max_windows, cells, dtype=torch.float32, device=self.device)
+        for index, indices in enumerate(prepared):
+            if indices is not None:
+                features[index] = torch.bincount(
+                    torch.from_numpy(indices).to(self.device), minlength=cells,
+                ).float()
+        features = torch.log1p(features).reshape(
+            self.max_windows, width, height, self.channels,
+        ).to(torch.float16)
+        mask = torch.tensor([indices is not None for indices in prepared], dtype=torch.bool, device=self.device)
+        return features, mask
+
+    def extract(self, event_file: Path) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.extract_prepared(self._prepare_windows(event_file))
 
 
 class VoxelAdapter(nn.Module):
@@ -278,6 +354,18 @@ class F3CLIPFeatureExtractor:
         return (f3_features, clip_features), (f3_mask, clip_mask)
 
 
+class EventCLIPFeatureExtractor(F3CLIPFeatureExtractor):
+    """Raw event voxels + frozen CLIP; the voxel branch occupies the fused F3 slot."""
+
+    def __init__(self, events: EventVoxelExtractor, clip: CLIPFeatureExtractor) -> None:
+        self.f3 = events
+        self.clip = clip
+        self.model_name = f"{events.model_name}|clip={clip.model_name}"
+        self.window_ms = events.window_ms
+        self.max_windows = events.max_windows
+        self.pool_size = events.pool_size
+
+
 class F3CLIPFeatureCache:
     def __init__(
         self, extractor: F3CLIPFeatureExtractor, data_root: Path, cache_dir: Path,
@@ -377,6 +465,12 @@ def build_extractor(config: dict[str, Any], device: torch.device) -> FeatureExtr
         return f3
     if backend == "voxel":
         return VoxelFeatureExtractor(window_ms, max_windows, pool_size)
+    if backend == "event-clip":
+        events = EventVoxelExtractor(
+            device, window_ms, max_windows, pool_size, config.get("event_time_bins", 20),
+        )
+        clip = CLIPFeatureExtractor(device, config["clip_model"], window_ms, max_windows, pool_size)
+        return EventCLIPFeatureExtractor(events, clip)
     if backend == "clip":
         return CLIPFeatureExtractor(
             device, config["clip_model"], window_ms, max_windows, pool_size
@@ -407,14 +501,19 @@ def load_finetuned_f3(
 
 def build_adapter(config: dict[str, Any]) -> nn.Module:
     backend = config.get("backend", "f3")
-    if backend == "f3-clip" and not config.get("clip_feature_dim"):
-        raise ValueError("F3-CLIP adapter requires clip_feature_dim")
+    if backend in ("f3-clip", "event-clip") and not config.get("clip_feature_dim"):
+        raise ValueError("Fused CLIP adapters require clip_feature_dim")
     keys = (
         "feature_dim", "lm_hidden_size", "max_windows", "pool_size",
         "adapter_hidden_size", "attention_heads", "transformer_layers",
     )
     adapter_config = {key: config[key] for key in keys}
-    if backend in ("f3", "f3-clip", "clip"):
+    if backend == "event-clip" and (
+        config.get("adapter_variant") != "resampler"
+        or config.get("resampler_architecture") != "spatial_downsample"
+    ):
+        raise ValueError("Event-CLIP requires the spatial_downsample resampler")
+    if backend in ("f3", "f3-clip", "clip", "event-clip"):
         variant = config.get("adapter_variant", "standard")
         if backend == "clip" and variant == "resampler":
             adapter_config["feature_dim"] = 0
@@ -437,7 +536,10 @@ def build_adapter(config: dict[str, Any]) -> nn.Module:
                 classifier_input=config.get("resampler_classifier_input", "projected"),
                 cls_token=config.get("resampler_cls_token", False),
                 cls_to_lm=config.get("resampler_cls_to_lm", False),
-                input_size=tuple(config["f3_input_size"]) if config.get("f3_input_size") else None,
+                input_size=(
+                    tuple(config["f3_input_size"]) if config.get("f3_input_size")
+                    else tuple(config["event_voxel_size"]) if config.get("event_voxel_size") else None
+                ),
                 gradient_checkpointing=config.get("gradient_checkpointing", False),
                 clip_feature_dim=(config["feature_dim"] if backend == "clip"
                                   else config.get("clip_feature_dim", 0)),

@@ -95,8 +95,10 @@ def run(args: argparse.Namespace) -> None:
     checkpoint = Path(args.checkpoint)
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
     backend = config.get("backend", "f3")
-    if backend not in ("f3", "clip", "f3-clip") or config.get("mode", "autoregressive") != "autoregressive":
-        raise ValueError("Grounding validation supports autoregressive F3, CLIP, and F3-CLIP checkpoints")
+    if (backend not in ("f3", "clip", "f3-clip", "event-clip")
+            or config.get("mode", "autoregressive") != "autoregressive"):
+        raise ValueError("Grounding validation supports autoregressive F3, CLIP, F3-CLIP, and event-CLIP checkpoints")
+    fused_branch = {"f3-clip": "f3", "event-clip": "event"}.get(backend)
     if hashlib.sha256(test_file.read_bytes()).hexdigest() != config["test_sha256"]:
         raise ValueError("The fixed test file differs from the training checkpoint")
     examples = load_eventgpt_examples(Path(args.annotations))
@@ -173,11 +175,11 @@ def run(args: argparse.Namespace) -> None:
                 "event_embedding_rms": event_rms, "text_embedding_rms": text_rms,
                 "event_to_text_rms_ratio": event_rms / text_rms,
             }
-            if backend == "f3-clip":
+            if fused_branch is not None:
                 if not (isinstance(features, tuple) and isinstance(mask, tuple)
                         and isinstance(swapped, tuple) and isinstance(swapped_mask, tuple)):
-                    raise ValueError("F3-CLIP validation requires paired features and masks")
-                row["swapped_f3_loss"] = lm.loss(
+                    raise ValueError("Fused CLIP validation requires paired features and masks")
+                row[f"swapped_{fused_branch}_loss"] = lm.loss(
                     adapter, (swapped[0], features[1]), (swapped_mask[0], mask[1]),
                     example.question, example.answer,
                 ).item()
@@ -214,8 +216,8 @@ def run(args: argparse.Namespace) -> None:
         "mean_event_to_text_rms_ratio": statistics.mean(row["event_to_text_rms_ratio"] for row in rows),
     }
     ablations = ["temporal_shuffled"]
-    if backend == "f3-clip":
-        ablations.extend(("swapped_f3", "swapped_clip", "swapped_both"))
+    if fused_branch is not None:
+        ablations.extend((f"swapped_{fused_branch}", "swapped_clip", "swapped_both"))
     for ablation in ablations:
         valid_rows = [row for row in rows if row[f"{ablation}_loss"] is not None]
         metrics[f"{ablation}_examples"] = len(valid_rows)

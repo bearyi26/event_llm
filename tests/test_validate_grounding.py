@@ -87,7 +87,7 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
         validate_grounding.run(args)
 
 
-@pytest.mark.parametrize("backend", ["f3", "clip", "f3-clip"])
+@pytest.mark.parametrize("backend", ["f3", "clip", "f3-clip", "event-clip"])
 def test_grounding_ablation_swaps_individual_modalities_and_shuffles_windows(tmp_path, monkeypatch, backend):
     examples = [
         Example("0", "a.npy", "question", "answer"),
@@ -111,7 +111,7 @@ def test_grounding_ablation_swaps_individual_modalities_and_shuffles_windows(tmp
 
     class Cache:
         def __init__(self, extractor, *args, **kwargs):
-            if backend == "f3-clip":
+            if backend in ("f3-clip", "event-clip"):
                 assert isinstance(extractor, FusedExtractor)
                 assert kwargs["enabled"] is True
 
@@ -122,7 +122,7 @@ def test_grounding_ablation_swaps_individual_modalities_and_shuffles_windows(tmp
                 (torch.tensor([4., 0., 6.]), torch.tensor([True, False, True]))
             )
             clip = 10 * f3
-            if backend == "f3-clip":
+            if backend in ("f3-clip", "event-clip"):
                 return (f3, clip), (mask, mask.clone())
             return (f3 if backend == "f3" else clip), mask
 
@@ -151,7 +151,7 @@ def test_grounding_ablation_swaps_individual_modalities_and_shuffles_windows(tmp
     monkeypatch.setattr(validate_grounding, "F3CLIPFeatureExtractor", FusedExtractor)
     monkeypatch.setattr(
         validate_grounding, "build_extractor",
-        lambda *args: FusedExtractor() if backend == "f3-clip" else object(),
+        lambda *args: FusedExtractor() if backend in ("f3-clip", "event-clip") else object(),
     )
     monkeypatch.setattr(validate_grounding, "build_adapter", lambda config: torch.nn.Linear(1, 1))
     monkeypatch.setattr(validate_grounding, "FeatureCache", Cache)
@@ -164,27 +164,28 @@ def test_grounding_ablation_swaps_individual_modalities_and_shuffles_windows(tmp
         count=2, test_count=100, max_new_tokens=4, device="cpu", validation_data_root=None,
     )
     validate_grounding.run(args)
+    branch = "event" if backend == "event-clip" else "f3"
     rows = [json.loads(line) for line in (output / "predictions.jsonl").read_text().splitlines()]
     metrics = json.loads((output / "metrics.json").read_text())
     assert rows[0]["temporal_permutation"] == [1, 0, 2]
     assert rows[1]["temporal_permutation"] == [2, 1, 0]
     assert metrics["temporal_shuffled_examples"] == 2
     assert all(row["zero_loss"] == 0 for row in rows)
-    if backend == "f3-clip":
+    if backend in ("f3-clip", "event-clip"):
         assert rows[0]["matched_loss"] == 210021
         assert rows[0]["swapped_both_loss"] == rows[0]["swapped_loss"] == 6040604
-        assert rows[0]["swapped_f3_loss"] == 210604
+        assert rows[0][f"swapped_{branch}_loss"] == 210604
         assert rows[0]["swapped_clip_loss"] == 6040021
         assert rows[0]["temporal_shuffled_loss"] == 120012
         assert rows[1]["temporal_shuffled_loss"] == 4060406
-        assert metrics["swapped_f3_examples"] == metrics["swapped_clip_examples"] == 2
+        assert metrics[f"swapped_{branch}_examples"] == metrics["swapped_clip_examples"] == 2
         assert metrics["swapped_both_loss"] == metrics["swapped_loss"]
     else:
         scale = 1 if backend == "f3" else 10
         assert rows[0]["matched_loss"] == 21 * scale
         assert rows[0]["swapped_loss"] == 604 * scale
         assert rows[0]["temporal_shuffled_loss"] == 12 * scale
-        assert "swapped_f3_loss" not in rows[0]
+        assert "swapped_f3_loss" not in rows[0] and "swapped_event_loss" not in rows[0]
 
 
 def test_temporal_shuffle_preserves_empty_windows_and_skips_single_valid_window():

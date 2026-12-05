@@ -400,6 +400,10 @@ class F3FeatureExtractor:
         return results
 
 
+def _supports_prepared_windows(extractor: object) -> bool:
+    return isinstance(extractor, F3FeatureExtractor) or getattr(extractor, "supports_prefetch", False)
+
+
 class FeatureCache:
     def __init__(
         self,
@@ -422,7 +426,7 @@ class FeatureCache:
     def prefetch(self, examples: Iterable[Example], workers: int = 2) -> Iterator[None]:
         if workers < 0:
             raise ValueError("Data workers must be non-negative")
-        if workers == 0 or self.enabled or not isinstance(self.extractor, F3FeatureExtractor):
+        if workers == 0 or self.enabled or not _supports_prepared_windows(self.extractor):
             yield
             return
         if self._pending is not None:
@@ -450,8 +454,8 @@ class FeatureCache:
                 self._submit_next = None
 
     def _prepared(self, path: Path) -> PreparedWindows:
-        if not isinstance(self.extractor, F3FeatureExtractor):
-            raise TypeError("Prepared windows require F3")
+        if not _supports_prepared_windows(self.extractor):
+            raise TypeError("Prepared windows require F3 or raw event voxels")
         if self._pending is None:
             return self.extractor._prepare_windows(path)
         if not self._pending:
@@ -509,7 +513,7 @@ class FeatureCache:
             payload = torch.load(cache_file, map_location="cpu", weights_only=True)
             return payload["features"], payload["window_mask"]
 
-        if self._pending is not None and isinstance(self.extractor, F3FeatureExtractor):
+        if self._pending is not None and _supports_prepared_windows(self.extractor):
             features, window_mask = self.extractor.extract_prepared(self._prepared(event_file))
         else:
             features, window_mask = self.extractor.extract(event_file)
@@ -684,7 +688,7 @@ class ResamplerEventAdapter(nn.Module):
         self.clip_type_embedding = nn.Parameter(torch.zeros(1, 1, adapter_hidden_size)) if clip_feature_dim else None
         if architecture == "spatial_downsample":
             if self.has_f3 and input_size != (640, 480):
-                raise ValueError("Spatial downsampling requires 640x480 F3 features")
+                raise ValueError("Spatial downsampling requires 640x480 F3 or event-voxel features")
             self.input_size = input_size
             self.grid_size = (20, 15)
         else:

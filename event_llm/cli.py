@@ -130,8 +130,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument("--epochs", type=int, default=1)
     train.add_argument("--mode", choices=("autoregressive", "diffusion"), default="autoregressive")
-    train.add_argument("--backend", choices=("f3", "f3-clip", "clip", "voxel"), default="f3")
+    train.add_argument(
+        "--backend", choices=("f3", "f3-clip", "clip", "event-clip", "voxel"), default="f3",
+        help="event-clip fuses trainable raw-event voxels with frozen CLIP",
+    )
     train.add_argument("--clip-model", default="openai/clip-vit-base-patch32")
+    train.add_argument(
+        "--event-time-bins", type=int, default=20,
+        help="event-clip unsigned voxel time bins per window (= input channels; 20 gives 1 ms bins)",
+    )
     train.add_argument("--gradient-accumulation-steps", type=int, default=8)
     train.add_argument(
         "--micro-batch-size", type=int, default=None,

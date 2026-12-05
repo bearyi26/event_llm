@@ -196,7 +196,7 @@ def test_clip_precompute_rejects_incompatible_settings(tmp_path, backend, disabl
     args.backend = backend
     args.precompute_clip_cache = True
     args.no_feature_cache = disabled
-    with pytest.raises(ValueError, match="requires f3-clip and feature caching"):
+    with pytest.raises(ValueError, match="requires f3-clip or event-clip and feature caching"):
         train.run_training(args)
 
 
@@ -1228,7 +1228,7 @@ def test_clip_batch_loss_combines_language_and_classification(backend):
 
 @pytest.mark.parametrize(
     ("backend", "classification_weight"),
-    [("f3", 0.0), ("clip", 0.0), ("clip", 0.3), ("f3-clip", 0.0), ("f3-clip", 0.3)],
+    [("f3", 0.0), ("clip", 0.0), ("clip", 0.3), ("f3-clip", 0.0), ("f3-clip", 0.3), ("event-clip", 0.3)],
 )
 def test_comparison_training_saves_reloadable_single_stage_checkpoint(
     tmp_path, monkeypatch, backend, classification_weight,
@@ -1254,6 +1254,8 @@ def test_comparison_training_saves_reloadable_single_stage_checkpoint(
         def get(self, example):
             f3, clip = torch.ones(1, 640, 480, 1), torch.ones(1, 49, 6)
             mask = torch.tensor([True])
+            if backend == "event-clip":
+                return (torch.ones(1, 640, 480, 20, dtype=torch.float16), clip), (mask, mask)
             if backend == "f3-clip":
                 return (f3, clip), (mask, mask)
             return (f3 if backend == "f3" else clip), mask
@@ -1302,6 +1304,11 @@ def test_comparison_training_saves_reloadable_single_stage_checkpoint(
     restored.load_state_dict(torch.load(output / "adapter.pt", weights_only=True), strict=True)
     expected = {"f3": 300 if backend != "clip" else 0, "clip": 49 if backend != "f3" else 0}
     expected["total"] = expected["f3"] + expected["clip"]
+    if backend == "event-clip":
+        expected["event"] = expected.pop("f3")
+        assert config["resampler_architecture"] == "spatial_downsample"
+        assert (config["event_voxel_size"], config["event_time_bins"], config["feature_dim"]) == ([640, 480], 20, 20)
+        assert config["event_voxel_polarity"] is False and config["event_voxel_bin_convention"]
     assert config["input_tokens_per_window"] == expected
     assert config["max_input_tokens"] == expected["total"]
     assert config["trainable_parameter_count"] == sum(p.numel() for p in restored.parameters())
@@ -1313,7 +1320,7 @@ def test_comparison_training_saves_reloadable_single_stage_checkpoint(
 @pytest.mark.parametrize(
     ("options", "error"),
     [
-        (["--finetune-f3"], "requires frozen backbones"),
+        (["--finetune-f3"], "require a frozen F3 backbone"),
         (["--grounding-loss-weight", "0.2"], "does not use grounding"),
         (["--event-class-loss-weight", "0.3", "--no-resampler-cls-token"], "dedicated CLS query"),
         (["--event-class-loss-weight", "0.3", "--resampler-cls-to-lm"], "dedicated CLS query"),
@@ -1321,7 +1328,7 @@ def test_comparison_training_saves_reloadable_single_stage_checkpoint(
         (["--resampler-queries", "10"], "requires 128 language queries"),
     ],
 )
-@pytest.mark.parametrize("backend", ["clip", "f3-clip"])
+@pytest.mark.parametrize("backend", ["clip", "f3-clip", "event-clip"])
 def test_clip_training_rejects_incompatible_settings(tmp_path, options, error, backend):
     if backend == "clip" and options == ["--finetune-f3"]:
         error = "F3 fine-tuning requires"

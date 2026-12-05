@@ -281,8 +281,8 @@ claim a GPU before training starts. The normal output overwrite check still
 applies.
 F3 fields are recomputed; frozen CLIP patches are cached independently, even
 in the fused backend. `--no-feature-cache` disables CLIP caching in training.
-`--precompute-clip-cache` is optional and requires `f3-clip` with caching
-enabled. It shifts CLIP work to a pre-training phase rather than eliminating
+`--precompute-clip-cache` is optional and requires `f3-clip` or `event-clip`
+with caching enabled. It shifts CLIP work to a pre-training phase rather than eliminating
 it, and reuses existing cache entries. Train and validation files are split
 across ranks and processed in batches of up to `--micro-batch-size` files per
 rank. The cache needs disk space; changing a cache-keyed input or model
@@ -298,6 +298,55 @@ token counts, including the maximum across configured windows. Each epoch's
 time, global examples/second, and rank-0 peak allocated and reserved CUDA
 memory (GiB), excluding validation. Cache warm-up, batch size, window count,
 and data loading affect throughput; use the same settings for comparisons.
+
+### Single-stage raw events + CLIP instruction training
+
+`--backend event-clip` replaces frozen F3 with deterministic event voxels. This
+controls the available event information and downstream processing, rather
+than F3's learned feature width:
+
+| Property | Raw events + CLIP | F3 + CLIP |
+| --- | --- | --- |
+| Sensor resolution / windows | 640x480, up to 3 x 20 ms | same |
+| Temporal resolution | 20 bins per window (1 ms) | about 1 ms timestamp quantization |
+| Polarity | ignored (unsigned counts, no cancellation) | ignored by pretrained F3 |
+| Input per window | 640x480x20 log1p event counts | 640x480x32 learned F3 field |
+| CNN | 128 -> 256 -> 512, kernels 4/4/3, strides 4/4/2 | same; only the first conv's input channels differ |
+| Tokens per window | 300 event + 49 CLIP | 300 F3 + 49 CLIP |
+| CLIP, embeddings, resampler, CLS head, frozen Nemotron, loss | identical | identical |
+| Trainable parameters (1,000 classes) | 10,003,048 | 10,027,624 |
+
+The 24,576-parameter gap, (32 - 20) x 128 x 4 x 4 or 0.245%, comes from the
+first convolution alone.
+
+Time bins use the same windows as `make_event_windows`. Window `k` covers
+`[t0 + k*20 ms, t0 + (k+1)*20 ms)`, where `t0` is the first event. Within a
+window, bin `b` covers the start-inclusive interval `[start + b ms, start +
+(b+1) ms)`. Bins are computed from raw microsecond timestamps in float64, so an
+event at exactly 1 ms goes to bin 1. F3's reverse-time encoding instead floors
+`(window_end - t)` to whole milliseconds. Its buckets are end-inclusive, so the
+resolution matches but the bucket edges are not identical. The bin convention,
+bin count, and polarity flag are part of the extractor identity
+(`event-voxel-640x480-20bins-unsigned-log1p-forward-start-inclusive-float64-us-v1`).
+They are also saved in the checkpoint config as `event_time_bins`,
+`event_voxel_polarity`, and `event_voxel_bin_convention`.
+
+Prefetch threads compute sparse cell indices on the CPU, about 6 ms per
+sample. The dense `[B, T, 640, 480, 20]` tensor is built on the GPU, like F3
+fields, and is not cached to disk. The CLIP branch still uses polarity-colored
+renderings, identical in both models.
+
+Run `bash scripts/train_event_clip.sh`. It matches `train_f3_clip.sh`: same
+data, batch size, 20 epochs, 0.3 classification loss, no grounding loss, and
+the 5% warmup / cosine-to-10% schedule. It writes to
+`runs/event_clip_t20_instruction_cls03_cosine` and refuses to overwrite an
+existing run. `validate_grounding` reports `swapped_event`, `swapped_clip`,
+and `swapped_both` ablations for these checkpoints.
+
+To start any two-GPU launcher automatically once GPUs 0 and 1 are idle, run
+`bash scripts/wait_gpu_train.sh event_clip` (or `clip` / `f3_clip`). It uses
+the same checks as `wait_train_clip.sh`; `GPU_FREE_THRESHOLD_MIB` (default 512)
+and `GPU_POLL_SECONDS` (default 60) override the idle threshold and interval.
 
 ### Legacy two-stage alternative
 

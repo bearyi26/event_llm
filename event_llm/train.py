@@ -29,7 +29,7 @@ from event_llm.data import (
     select_train_validation_examples,
 )
 from event_llm.baselines import (
-    CLIPFeatureCache, F3CLIPFeatureCache, F3CLIPFeatureExtractor, build_adapter, build_extractor,
+    CLIPFeatureCache, EventVoxelExtractor, F3CLIPFeatureCache, F3CLIPFeatureExtractor, build_adapter, build_extractor,
     load_finetuned_f3,
 )
 from event_llm.models import (
@@ -773,8 +773,11 @@ def _run_semantic_adaptation(args: Any, device: torch.device, rank: int, world_s
 
 
 def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -> None:
-    fused = args.backend == "f3-clip"
+    fused = args.backend in ("f3-clip", "event-clip")
     uses_f3 = args.backend in ("f3", "f3-clip")
+    uses_voxels = args.backend == "event-clip"
+    clip_backends = ("f3-clip", "clip", "event-clip")
+    resampler_backends = ("f3", "f3-clip", "clip", "event-clip")
     if args.micro_batch_size is None:
         args.micro_batch_size = 1
     if args.grounding_loss_weight is None:
@@ -782,7 +785,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if args.event_class_loss_weight is None:
         args.event_class_loss_weight = 0.0
     if args.adapter_variant is None:
-        args.adapter_variant = "resampler" if args.backend in ("f3", "clip", "f3-clip") else "standard"
+        args.adapter_variant = "resampler" if args.backend in resampler_backends else "standard"
     if uses_f3 and args.pool_size is not None and not getattr(args, "_f3_pool_size_defaulted", False):
         raise ValueError("--pool-size does not apply to unpooled F3 features")
     if args.pool_size is None:
@@ -799,26 +802,30 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             raise ValueError("--f3-pool-mode does not apply to unpooled F3 features")
         args.f3_crop_sensor = True
     if fused and (args.finetune_f3 or args.freeze_f3_epochs):
-        raise ValueError("F3-CLIP requires frozen backbones")
+        raise ValueError("Fused CLIP backends require a frozen F3 backbone")
     if args.precompute_clip_cache and (not fused or args.no_feature_cache):
-        raise ValueError("--precompute-clip-cache requires f3-clip and feature caching")
-    if args.backend in ("f3-clip", "clip") and args.grounding_loss_weight:
+        raise ValueError("--precompute-clip-cache requires f3-clip or event-clip and feature caching")
+    if args.event_time_bins <= 0:
+        raise ValueError("event-time-bins must be positive")
+    if not uses_voxels and args.event_time_bins != 20:
+        raise ValueError("--event-time-bins requires the event-clip backend")
+    if args.backend in clip_backends and args.grounding_loss_weight:
         raise ValueError("CLIP comparison does not use grounding loss")
-    if args.backend in ("f3-clip", "clip") and args.event_class_loss_weight:
+    if args.backend in clip_backends and args.event_class_loss_weight:
         if args.resampler_cls_token is False or args.resampler_cls_to_lm is True:
             raise ValueError("CLIP classification requires a dedicated CLS query excluded from language tokens")
         args.resampler_cls_token = True
-    if args.backend in ("f3-clip", "clip") and (
+    if args.backend in clip_backends and (
         (args.resampler_cls_token is True and not args.event_class_loss_weight)
         or args.resampler_cls_to_lm is True
     ):
         raise ValueError("CLIP comparison uses language queries only")
-    if args.backend in ("f3", "f3-clip", "clip") and args.resampler_queries != 128:
+    if args.backend in resampler_backends and args.resampler_queries != 128:
         raise ValueError("F3/CLIP training requires 128 language queries")
     if fused and args.mode != "autoregressive":
-        raise ValueError("F3-CLIP requires autoregressive language training")
+        raise ValueError("Fused CLIP backends require autoregressive language training")
     if fused and args.init_checkpoint:
-        raise ValueError("F3-CLIP requires a fresh adapter; use --f3-checkpoint for adapted F3")
+        raise ValueError("Fused CLIP backends require a fresh adapter; use --f3-checkpoint for adapted F3")
     if (args.epochs <= 0 or args.gradient_accumulation_steps <= 0
             or args.micro_batch_size <= 0 or args.log_every <= 0 or args.pool_size <= 0):
         raise ValueError("epochs, gradient accumulation, micro-batch size, log interval, and pool size must be positive")
@@ -845,9 +852,9 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         )
     if args.grounding_loss_weight and args.gradient_accumulation_steps < 2 * world_size:
         raise ValueError("Grounding loss requires at least two examples per rank in each full accumulation group")
-    if args.adapter_variant != "standard" and args.backend not in ("f3", "f3-clip", "clip"):
+    if args.adapter_variant != "standard" and args.backend not in resampler_backends:
         raise ValueError("The selected adapter variant requires the F3 backend")
-    if args.backend == "clip" and args.adapter_variant != "resampler":
+    if args.backend in ("clip", "event-clip") and args.adapter_variant != "resampler":
         raise ValueError("CLIP training requires the resampler adapter")
     if args.resampler_queries <= 0:
         raise ValueError("resampler-queries must be positive")
@@ -947,7 +954,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if args.max_windows is None:
         args.max_windows = (
             source_config["max_windows"] if args.init_checkpoint
-            else 3 if args.backend in ("f3", "f3-clip", "clip") else 5
+            else 3 if args.backend in resampler_backends else 5
         )
     if args.resampler_cls_token is None:
         args.resampler_cls_token = (
@@ -976,7 +983,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             source_config.get("resampler_architecture", "legacy")
             if args.init_checkpoint else "spatial_downsample"
         )
-    if uses_f3 and resampler_architecture != "spatial_downsample":
+    if (uses_f3 or uses_voxels) and resampler_architecture != "spatial_downsample":
         raise ValueError("F3 training requires the spatial_downsample architecture and a fresh compatible checkpoint")
     reverse_time = args.f3_reverse_time
     if reverse_time is None:
@@ -1013,6 +1020,10 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             source_config.get("f3_sensor_size") if args.init_checkpoint
             else list(DEFAULT_F3_SENSOR_SIZE) if uses_f3 else None
         ),
+        "event_time_bins": args.event_time_bins if uses_voxels else None,
+        "event_voxel_polarity": False if uses_voxels else None,
+        "event_voxel_bin_convention": EventVoxelExtractor.bin_convention if uses_voxels else None,
+        "event_voxel_size": list(EventVoxelExtractor.grid_size) if uses_voxels else None,
     }
     if args.f3_checkpoint:
         if args.f3_reverse_time is False:
@@ -1034,7 +1045,9 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             f3_sensor_size=encoder_config.get("f3_sensor_size"),
         )
     extractor = build_extractor(extractor_config, device)
-    if isinstance(extractor, (F3FeatureExtractor, F3CLIPFeatureExtractor)):
+    if isinstance(extractor, F3FeatureExtractor) or (
+        isinstance(extractor, F3CLIPFeatureExtractor) and isinstance(extractor.f3, F3FeatureExtractor)
+    ):
         (extractor.f3 if fused else extractor).keep_features_on_device = True
     if args.f3_checkpoint:
         load_finetuned_f3(extractor, encoder_config, Path(args.f3_checkpoint))
@@ -1156,7 +1169,9 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if isinstance(adapter, ResamplerEventAdapter):
         f3_tokens = math.prod(adapter.grid_size) if adapter.has_f3 else 0
         clip_tokens = adapter.clip_num_patches if adapter.clip_projection is not None else 0
-        input_tokens_per_window = {"f3": f3_tokens, "clip": clip_tokens, "total": f3_tokens + clip_tokens}
+        input_tokens_per_window = {
+            "event" if uses_voxels else "f3": f3_tokens, "clip": clip_tokens, "total": f3_tokens + clip_tokens,
+        }
     else:
         input_tokens_per_window = None
     if rank == 0:

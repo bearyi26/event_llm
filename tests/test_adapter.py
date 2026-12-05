@@ -1231,6 +1231,75 @@ def test_voxel_encoder_receives_gradients_and_evaluation_can_precompute() -> Non
     assert model.encoder[0].weight.grad is not None
 
 
+def test_event_voxels_use_unsigned_1ms_bins_and_prefetch_in_order(tmp_path) -> None:
+    from event_llm.baselines import EventVoxelExtractor
+
+    events = {
+        "x": np.array([0, 639, 4, 4, 4, 7, 7], dtype=np.int64),
+        "y": np.array([0, 479, 2, 2, 2, 3, 3], dtype=np.int64),
+        "t": np.array([0, 19_999, 999, 1_000, 45_000, 2_000, 2_500], dtype=np.int64),
+        "p": np.array([1, 0, 1, 1, 1, 1, 0], dtype=np.int64),
+    }
+    path = tmp_path / "event_npy" / "events.npy"
+    path.parent.mkdir()
+    np.save(path, events, allow_pickle=True)
+    extractor = EventVoxelExtractor(torch.device("cpu"), window_ms=20, max_windows=3, pool_size=8)
+    features, mask = extractor.extract(path)
+    assert features.shape == (3, 640, 480, 20) and features.dtype == torch.float16
+    assert mask.tolist() == [True, False, True]
+    counts = torch.expm1(features.float()).round()
+    assert counts.sum() == 7
+    assert counts[0, 0, 0, 0] == 1
+    assert counts[0, 639, 479, 19] == 1  # 19.999 ms -> last bin
+    assert counts[0, 4, 2, 0] == 1 and counts[0, 4, 2, 1] == 1  # bins are start-inclusive
+    assert counts[0, 7, 3, 2] == 2  # opposite polarities add, never cancel
+    assert counts[2, 4, 2, 5] == 1  # 45 ms -> window 2 (starts at 40 ms), bin 5
+    assert not counts[1].any()
+
+    examples = [Example("0", "events.npy", "q", "a")] * 2
+    cache = FeatureCache(extractor, tmp_path, tmp_path / "cache", enabled=False)
+    with cache.prefetch(examples, workers=2):
+        assert cache._pending is not None
+        prefetched = [cache.get(example)[0] for example in examples]
+    assert all(torch.equal(item, features) for item in prefetched)
+
+    np.save(path, {**events, "t": np.array([0, 60_000, 1, 2, 3, 4, 5])}, allow_pickle=True)
+    with pytest.raises(ValueError, match="exceeding"):
+        extractor.extract(path)
+
+
+def test_event_clip_adapter_differs_from_f3_clip_only_in_first_convolution() -> None:
+    from event_llm.baselines import build_adapter
+
+    config = {
+        "clip_feature_dim": 6, "clip_num_patches": 49, "lm_hidden_size": 12,
+        "max_windows": 2, "pool_size": 24, "adapter_hidden_size": 16, "attention_heads": 4,
+        "transformer_layers": 1, "adapter_variant": "resampler", "resampler_queries": 128,
+        "resampler_architecture": "spatial_downsample", "resampler_cls_token": True,
+        "event_class_names": [str(i) for i in range(5)],
+    }
+    event = build_adapter({**config, "backend": "event-clip", "feature_dim": 20, "event_voxel_size": [640, 480]})
+    f3 = build_adapter({**config, "backend": "f3-clip", "feature_dim": 32, "f3_input_size": [640, 480]})
+    event_shapes = {n: p.shape for n, p in event.named_parameters()}
+    f3_shapes = {n: p.shape for n, p in f3.named_parameters()}
+    assert event_shapes.keys() == f3_shapes.keys()
+    assert {n for n in event_shapes if event_shapes[n] != f3_shapes[n]} == {"spatial_encoder.0.weight"}
+    assert event_shapes["spatial_encoder.0.weight"] == (128, 20, 4, 4)
+    count = lambda model: sum(p.numel() for p in model.parameters())
+    assert count(f3) - count(event) == (32 - 20) * 128 * 4 * 4
+    voxels = torch.rand(1, 2, 640, 480, 20, dtype=torch.float16)
+    clip = torch.rand(1, 2, 49, 6)
+    mask = torch.tensor([[True, False]])
+    output, output_mask, logits = event.forward_with_classification((voxels, clip), (mask, mask))
+    assert output.shape == (1, 128, 12) and output_mask.all() and logits.shape == (1, 5)
+    (output.sum() + logits.sum()).backward()
+    assert event.spatial_encoder[0].weight.grad.abs().sum() > 0
+    assert event.clip_projection.weight.grad.abs().sum() > 0
+    with pytest.raises(ValueError, match="spatial_downsample"):
+        build_adapter({**config, "backend": "event-clip", "feature_dim": 20, "event_voxel_size": [640, 480],
+                       "resampler_architecture": "conv_mlp"})
+
+
 def test_clip_aggregation_ignores_empty_windows() -> None:
     model = CLIPAdapter(feature_dim=4, lm_hidden_size=6, adapter_hidden_size=8)
     features = torch.randn(1, 2, 3, 4)
