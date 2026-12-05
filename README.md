@@ -273,6 +273,12 @@ Run `bash scripts/train_clip.sh` for the CLIP-only baseline, which writes to
 It matches the fusion launcher's data, batch size, epoch count, LR schedule,
 and dedicated CLS-query classification objective. Only the CLIP encoder supplies
 features; the CLIP-only baseline does not use cache precomputation.
+To wait until GPUs 0 and 1 each use at most 512 MiB before starting it, run
+`bash scripts/wait_train_clip.sh`. The script checks every 60 seconds and
+selects those two GPUs; it rejects a conflicting `CUDA_VISIBLE_DEVICES` setting.
+This is a point-in-time memory check, not a reservation: another process could
+claim a GPU before training starts. The normal output overwrite check still
+applies.
 F3 fields are recomputed; frozen CLIP patches are cached independently, even
 in the fused backend. `--no-feature-cache` disables CLIP caching in training.
 `--precompute-clip-cache` is optional and requires `f3-clip` with caching

@@ -121,3 +121,71 @@ def test_clip_baseline_script_runs_one_stage_and_refuses_existing_output(tmp_pat
     assert (args.micro_batch_size, args.gradient_accumulation_steps) == (4, 32)
     assert (args.lr_schedule, args.warmup_ratio, args.min_lr_ratio) == ("cosine", 0.05, 0.1)
     assert args.output_dir == "runs/clip_instruction_cls03_cosine"
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_clip_waiter_starts_only_after_both_gpus_are_available(tmp_path, busy):
+    root = tmp_path / "repo"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "scripts" / "wait_train_clip.sh"
+    shutil.copyfile(source, scripts / source.name)
+    (scripts / "train_clip.sh").write_text(
+        'printf "%s %s\\n" "$CUDA_VISIBLE_DEVICES" "$CUDA_DEVICE_ORDER" > "$TEST_STARTED"\n'
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    smi = bin_dir / "nvidia-smi"
+    smi.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$1" == "--id=1" && "$TEST_BUSY" == 1 && ! -e "$TEST_WAITED" ]]; then\n'
+        '  echo 513\n'
+        'else\n'
+        '  echo 512\n'
+        'fi\n'
+    )
+    smi.chmod(0o755)
+    sleep = bin_dir / "sleep"
+    sleep.write_text('#!/usr/bin/env bash\nprintf "%s" "$1" > "$TEST_WAITED"\n')
+    sleep.chmod(0o755)
+    started, waited = tmp_path / "started", tmp_path / "waited"
+    env = {
+        **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TEST_BUSY": str(int(busy)), "TEST_STARTED": str(started), "TEST_WAITED": str(waited),
+    }
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    result = subprocess.run(
+        ["bash", str(scripts / source.name)], env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert started.read_text().strip() == "0,1 PCI_BUS_ID"
+    assert waited.exists() is busy
+    if busy:
+        assert waited.read_text() == "60"
+
+
+@pytest.mark.parametrize("failure", ["query", "invalid", "visibility"])
+def test_clip_waiter_fails_safely(tmp_path, failure):
+    root = tmp_path / "repo"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "scripts" / "wait_train_clip.sh"
+    shutil.copyfile(source, scripts / source.name)
+    (scripts / "train_clip.sh").write_text('touch "$TEST_STARTED"\n')
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    smi = bin_dir / "nvidia-smi"
+    smi.write_text("#!/usr/bin/env bash\n" + ("exit 1\n" if failure == "query" else "echo N/A\n"))
+    smi.chmod(0o755)
+    started = tmp_path / "started"
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "TEST_STARTED": str(started)}
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    if failure == "visibility":
+        env["CUDA_VISIBLE_DEVICES"] = "1"
+    result = subprocess.run(
+        ["bash", str(scripts / source.name)], env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0 and not started.exists()
+    assert {"query": "Failed to query", "invalid": "Invalid GPU", "visibility": "CUDA_VISIBLE_DEVICES"}[
+        failure
+    ] in result.stderr
