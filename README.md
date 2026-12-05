@@ -213,7 +213,7 @@ autoregressive language NLL only, with no classification, CLS query, or
 grounding loss. All three use the same 128-query resampler and language
 projection. Run each with the same split, seed, window count and budget.
 
-For fused training, `--event-class-loss-weight 0.3` enables the optional
+For fused or CLIP-only training, `--event-class-loss-weight 0.3` enables the optional
 auxiliary classifier with a dedicated CLS query plus 128 language queries.
 The CLS query is excluded from Nemotron's input; both objectives train in one
 stage with frozen encoders. Classification uses ImageNet synset labels from
@@ -268,6 +268,11 @@ memory; compare examples per second rather than GPU power.
 
 Use `--backend f3` or `--backend clip` with separate output directories for
 the standalone comparisons. No semantic-adaptation checkpoint is required.
+Run `bash scripts/train_clip.sh` for the CLIP-only baseline, which writes to
+`runs/clip_instruction_cls03_cosine` and refuses to overwrite an existing run.
+It matches the fusion launcher's data, batch size, epoch count, LR schedule,
+and dedicated CLS-query classification objective. Only the CLIP encoder supplies
+features; the CLIP-only baseline does not use cache precomputation.
 F3 fields are recomputed; frozen CLIP patches are cached independently, even
 in the fused backend. `--no-feature-cache` disables CLIP caching in training.
 `--precompute-clip-cache` is optional and requires `f3-clip` with caching

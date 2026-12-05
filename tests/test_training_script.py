@@ -85,3 +85,39 @@ def test_f3_clip_script_runs_one_stage_and_refuses_existing_output(tmp_path, exi
     assert args.grounding_loss_weight == 0
     assert args.lr_schedule == "cosine"
     assert args.warmup_ratio == 0.05 and args.min_lr_ratio == 0.1
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_clip_baseline_script_runs_one_stage_and_refuses_existing_output(tmp_path, existing):
+    root = tmp_path / "repo"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "scripts" / "train_clip.sh"
+    script = scripts / source.name
+    shutil.copyfile(source, script)
+    torchrun = root / ".venv" / "bin" / "torchrun"
+    torchrun.parent.mkdir(parents=True)
+    torchrun.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$TEST_LOG\"\n")
+    torchrun.chmod(0o755)
+    if existing:
+        (root / "runs" / "clip_instruction_cls03_cosine").mkdir(parents=True)
+    log = tmp_path / "commands"
+    result = subprocess.run(
+        ["bash", str(script)], cwd=tmp_path, env={**os.environ, "TEST_LOG": str(log)},
+        capture_output=True, text=True,
+    )
+    if existing:
+        assert result.returncode != 0 and not log.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1
+    args = _build_parser().parse_args(shlex.split(lines[0])[4:])
+    assert args.command == "train" and args.backend == "clip" and args.distributed
+    assert not args.finetune_f3 and not args.init_checkpoint
+    assert args.event_class_loss_weight == 0.3 and args.grounding_loss_weight == 0
+    assert args.resampler_cls_token and not args.resampler_cls_to_lm and not args.precompute_clip_cache
+    assert (args.train_limit, args.validation_limit, args.epochs) == (84652, 1000, 20)
+    assert (args.micro_batch_size, args.gradient_accumulation_steps) == (4, 32)
+    assert (args.lr_schedule, args.warmup_ratio, args.min_lr_ratio) == ("cosine", 0.05, 0.1)
+    assert args.output_dir == "runs/clip_instruction_cls03_cosine"

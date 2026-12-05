@@ -804,14 +804,12 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("--precompute-clip-cache requires f3-clip and feature caching")
     if args.backend in ("f3-clip", "clip") and args.grounding_loss_weight:
         raise ValueError("CLIP comparison does not use grounding loss")
-    if args.backend == "clip" and args.event_class_loss_weight:
-        raise ValueError("CLIP comparison does not use classification loss")
-    if fused and args.event_class_loss_weight:
+    if args.backend in ("f3-clip", "clip") and args.event_class_loss_weight:
         if args.resampler_cls_token is False or args.resampler_cls_to_lm is True:
-            raise ValueError("F3-CLIP classification requires a dedicated CLS query excluded from language tokens")
+            raise ValueError("CLIP classification requires a dedicated CLS query excluded from language tokens")
         args.resampler_cls_token = True
     if args.backend in ("f3-clip", "clip") and (
-        (args.resampler_cls_token is True and not (fused and args.event_class_loss_weight))
+        (args.resampler_cls_token is True and not args.event_class_loss_weight)
         or args.resampler_cls_to_lm is True
     ):
         raise ValueError("CLIP comparison uses language queries only")

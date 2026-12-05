@@ -1165,7 +1165,8 @@ def test_resampler_class_loss_trains_shared_features_and_skips_unlabeled() -> No
     ).item() == 0
 
 
-def test_fused_batch_loss_combines_language_and_classification():
+@pytest.mark.parametrize("backend", ["clip", "f3-clip"])
+def test_clip_batch_loss_combines_language_and_classification(backend):
     from event_llm.models import ResamplerEventAdapter
 
     examples = [
@@ -1175,26 +1176,33 @@ def test_fused_batch_loss_combines_language_and_classification():
 
     class FusedCache:
         def get(self, example):
-            return (torch.ones(1, 2, 2, 4), torch.ones(1, 3, 6)), (
-                torch.tensor([True]), torch.tensor([True]),
-            )
+            f3, clip = torch.ones(1, 2, 2, 4), torch.ones(1, 3, 6)
+            mask = torch.tensor([True])
+            return ((f3, clip), (mask, mask)) if backend == "f3-clip" else (clip, mask)
 
     class Model:
         device = torch.device("cpu")
 
         def batch_loss(self, adapter, features, masks, questions, answers, event_encoding=None):
-            assert event_encoding is not None
+            if event_encoding is None:
+                event_encoding = adapter(features, masks)
             return event_encoding[0].square().mean()
 
     adapter = ResamplerEventAdapter(
-        feature_dim=4, clip_feature_dim=6, lm_hidden_size=12, max_windows=1, pool_size=2,
+        feature_dim=4 if backend == "f3-clip" else 0,
+        clip_feature_dim=6, lm_hidden_size=12, max_windows=1, pool_size=2,
         adapter_hidden_size=16, attention_heads=4, transformer_layers=1,
         num_queries=128, num_event_classes=1000, cls_token=True, clip_num_patches=3,
     ).eval()
     features, masks = FusedCache().get(examples[0])
-    batched_features = tuple(torch.stack([part, part]) for part in features)
-    batched_masks = tuple(torch.stack([part, part]) for part in masks)
+    if backend == "f3-clip":
+        batched_features = tuple(torch.stack([part, part]) for part in features)
+        batched_masks = tuple(torch.stack([part, part]) for part in masks)
+    else:
+        batched_features = torch.stack([features, features])
+        batched_masks = torch.stack([masks, masks])
     embeddings, _, logits = adapter.forward_with_classification(batched_features, batched_masks)
+    assert embeddings.shape == (2, 128, 12) and logits.shape == (2, 1000)
     expected = embeddings.square().mean() + 0.2 * torch.nn.functional.cross_entropy(
         logits[:1], torch.tensor([0]), reduction="sum",
     ) / 2
@@ -1207,11 +1215,20 @@ def test_fused_batch_loss_combines_language_and_classification():
     assert adapter.clip_projection.weight.grad.abs().sum() > 0
     assert adapter.event_classifier.weight.grad.abs().sum() > 0
     assert adapter.output_projection[1].weight.grad.abs().sum() > 0
+    adapter.zero_grad(set_to_none=True)
+    unlabeled = [examples[1], examples[1]]
+    unlabeled_loss = train._batch_loss(
+        unlabeled, FusedCache(), Model(), adapter, "autoregressive",
+        event_class_loss_weight=0.2, event_class_indices={"n00000001": 0},
+    )
+    unlabeled_loss.backward()
+    assert adapter.event_classifier.weight.grad is None
+    assert adapter.clip_projection.weight.grad.abs().sum() > 0
 
 
 @pytest.mark.parametrize(
     ("backend", "classification_weight"),
-    [("f3", 0.0), ("clip", 0.0), ("f3-clip", 0.0), ("f3-clip", 0.3)],
+    [("f3", 0.0), ("clip", 0.0), ("clip", 0.3), ("f3-clip", 0.0), ("f3-clip", 0.3)],
 )
 def test_comparison_training_saves_reloadable_single_stage_checkpoint(
     tmp_path, monkeypatch, backend, classification_weight,
@@ -1304,9 +1321,12 @@ def test_comparison_training_saves_reloadable_single_stage_checkpoint(
         (["--resampler-queries", "10"], "requires 128 language queries"),
     ],
 )
-def test_fused_training_rejects_incompatible_settings(tmp_path, options, error):
+@pytest.mark.parametrize("backend", ["clip", "f3-clip"])
+def test_clip_training_rejects_incompatible_settings(tmp_path, options, error, backend):
+    if backend == "clip" and options == ["--finetune-f3"]:
+        error = "F3 fine-tuning requires"
     args = _args(tmp_path, "invalid")
-    args.backend = "f3-clip"
+    args.backend = backend
     args.event_class_loss_weight = None
     extra = _build_parser().parse_args(["train", "--backend", "f3-clip", *options])
     for option in ("finetune_f3", "grounding_loss_weight", "event_class_loss_weight",
