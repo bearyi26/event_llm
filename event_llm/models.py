@@ -32,6 +32,24 @@ PreparedWindows = list[tuple[int, np.ndarray, tuple[float, float, float, float] 
 FeatureTensor = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
+def _diffusion_padding_sdpa(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    *,
+    diffusion_padding_mask: torch.Tensor,
+    **kwargs,
+) -> tuple[torch.Tensor, None]:
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    # NVIDIA drops attention_mask in diffusion mode but forwards extra kwargs.
+    return sdpa_attention_forward(
+        module, query, key, value, diffusion_padding_mask[:, None, None, :], **kwargs,
+    )
+
+
 def stack_feature_tensors(values: list[FeatureTensor]) -> FeatureTensor:
     if isinstance(values[0], tuple):
         first, second = [], []
@@ -120,6 +138,7 @@ class F3FeatureExtractor:
         self.crop_sensor = crop_sensor
         self.pool_mode = pool_mode
         self.raw_features = raw_features
+        self.keep_features_on_device = True
         self.checkpoint_identity = ""
         self.gradient_checkpointing = gradient_checkpointing
         self.compile_enabled = compile_model and device.type == "cuda"
@@ -283,7 +302,7 @@ class F3FeatureExtractor:
         feature_dim: int | None = None
 
         trainable = getattr(self, "trainable", False)
-        keep_device = trainable or getattr(self, "keep_features_on_device", False)
+        keep_device = trainable or getattr(self, "keep_features_on_device", True)
         with nullcontext() if trainable else torch.inference_mode():
             for index, points_array, region in windows:
                 points = torch.from_numpy(points_array).to(self.device)
@@ -375,7 +394,7 @@ class F3FeatureExtractor:
             [None] * self.max_windows for _ in prepared
         ]
         trainable = getattr(self, "trainable", False)
-        keep_device = trainable or getattr(self, "keep_features_on_device", False)
+        keep_device = trainable or getattr(self, "keep_features_on_device", True)
         with nullcontext() if trainable else torch.inference_mode():
             for start in range(0, len(windows), window_batch_size):
                 group = windows[start:start + window_batch_size]
@@ -510,7 +529,9 @@ class FeatureCache:
             raise FileNotFoundError(f"Event data is missing: {event_file}")
         cache_file = self._cache_path(example, event_file) if self.enabled else None
         if cache_file is not None and cache_file.is_file():
-            payload = torch.load(cache_file, map_location="cpu", weights_only=True)
+            payload = torch.load(
+                cache_file, map_location=getattr(self.extractor, "device", "cpu"), weights_only=True,
+            )
             return payload["features"], payload["window_mask"]
 
         if self._pending is not None and _supports_prepared_windows(self.extractor):
@@ -521,7 +542,10 @@ class FeatureCache:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             temporary_file = cache_file.with_suffix(f".{os.getpid()}.tmp")
             torch.save(
-                {"features": features, "window_mask": window_mask},
+                {
+                    "features": move_feature_tensor(features, torch.device("cpu")),
+                    "window_mask": move_feature_tensor(window_mask, torch.device("cpu")),
+                },
                 temporary_file,
             )
             os.replace(temporary_file, cache_file)
@@ -1183,6 +1207,133 @@ class NemotronLanguageModel:
         sample_losses = sample_losses.scatter_add(0, sample_ids, token_losses)
         return sample_losses / answer_positions.sum(dim=1)
 
+    def sample_diffusion_noise(
+        self, answer: str, eps: float = 1e-3,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._diffusion_noise(self._answer_ids(answer), eps)
+
+    def _diffusion_noise(
+        self,
+        answer_ids: torch.Tensor,
+        eps: float,
+        noise: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not math.isfinite(eps) or not 0 < eps < 1:
+            raise ValueError("diffusion eps must be finite and in (0, 1)")
+        if noise is None:
+            p_mask = (1 - eps) * torch.rand((), device=self.device) + eps
+            masked = torch.rand(answer_ids.shape, device=self.device) < p_mask
+        else:
+            p_mask, masked = noise
+            p_mask = p_mask.to(self.device)
+            masked = masked.to(self.device)
+            if (p_mask.numel() != 1 or not torch.isfinite(p_mask).all()
+                    or not 0 < p_mask.item() <= 1):
+                raise ValueError("diffusion masking probability must be a finite scalar in (0, 1]")
+            if masked.dtype != torch.bool or masked.shape != answer_ids.shape:
+                raise ValueError("diffusion token mask must be boolean and match the answer tokens")
+        return p_mask, masked
+
+    def batch_diffusion_loss(
+        self,
+        adapter: nn.Module,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
+        questions: list[str],
+        answers: list[str],
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
+        eps: float = 1e-3,
+    ) -> torch.Tensor:
+        return self.batch_diffusion_losses(
+            adapter, features, window_mask, questions, answers,
+            event_encoding=event_encoding, eps=eps,
+        ).mean()
+
+    def batch_diffusion_losses(
+        self,
+        adapter: nn.Module,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
+        questions: list[str],
+        answers: list[str],
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
+        eps: float = 1e-3,
+        noises: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> torch.Tensor:
+        feature_batch = features[0] if isinstance(features, tuple) else features
+        mask_batch = window_mask[0] if isinstance(window_mask, tuple) else window_mask
+        batch_size = len(questions)
+        if not batch_size or len(answers) != batch_size or feature_batch.shape[0] != batch_size:
+            raise ValueError("Batch features, questions, and answers must have the same nonzero length")
+        if mask_batch.shape[0] != batch_size:
+            raise ValueError("Batch window masks must match the number of questions")
+        if noises is not None and len(noises) != batch_size:
+            raise ValueError("Diffusion noise draws must match the batch size")
+        mask_id = self.model.config.mask_token_id
+        if mask_id is None:
+            raise RuntimeError("Nemotron does not define a diffusion mask token")
+        self._use_causal_attention()
+        if event_encoding is None:
+            event_embeddings, event_mask = adapter(
+                move_feature_tensor(features, self.device, floating=True),
+                move_feature_tensor(window_mask, self.device),
+            )
+        else:
+            event_embeddings, event_mask = event_encoding
+        event_embeddings = event_embeddings.to(self.dtype)
+        embedding_layer = self.model.get_input_embeddings()
+        embeddings, labels, masked_positions, probabilities, answer_lengths = [], [], [], [], []
+        for i, (question, answer) in enumerate(zip(questions, answers, strict=True)):
+            prompt_ids, answer_ids = self._prompt_ids(question), self._answer_ids(answer)
+            probability, masked = self._diffusion_noise(
+                answer_ids, eps, None if noises is None else noises[i],
+            )
+            prefix = torch.cat((
+                event_embeddings[i][event_mask[i].bool()], embedding_layer(prompt_ids)[0],
+            ))
+            noisy_ids = answer_ids.masked_fill(masked, mask_id)
+            embeddings.append(torch.cat((prefix, embedding_layer(noisy_ids)[0])))
+            labels.append(torch.cat((
+                torch.full((prefix.shape[0],), -100, dtype=torch.long, device=self.device),
+                answer_ids[0],
+            )))
+            masked_positions.append(torch.cat((
+                torch.zeros(prefix.shape[0], dtype=torch.bool, device=self.device), masked[0],
+            )))
+            probabilities.append(probability)
+            answer_lengths.append(answer_ids.numel())
+        inputs = nn.utils.rnn.pad_sequence(embeddings, batch_first=True)
+        labels_batch = nn.utils.rnn.pad_sequence(labels, batch_first=True, padding_value=-100)
+        masked_batch = nn.utils.rnn.pad_sequence(masked_positions, batch_first=True)
+        if not masked_batch.any():
+            return inputs.float().sum(dim=(1, 2)) * 0
+        lengths = torch.tensor([item.shape[0] for item in embeddings], device=self.device)
+        padding_mask = torch.arange(inputs.shape[1], device=self.device)[None, :] < lengths[:, None]
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        ALL_ATTENTION_FUNCTIONS.register("event_llm_diffusion_padding_sdpa", _diffusion_padding_sdpa)
+        encoder_config = self.model.encoder.config
+        original_attention = encoder_config._attn_implementation
+        self._set_diffusion_attention(True)
+        encoder_config._attn_implementation = "event_llm_diffusion_padding_sdpa"
+        try:
+            outputs = self.model.encoder(
+                inputs_embeds=inputs,
+                attention_mask=padding_mask,
+                diffusion_padding_mask=padding_mask,
+                use_cache=False,
+            )
+        finally:
+            encoder_config._attn_implementation = original_attention
+            self._use_causal_attention()
+        logits = self.model.diffusion_head(outputs.last_hidden_state[masked_batch]).float()
+        token_loss = F.cross_entropy(logits, labels_batch[masked_batch], reduction="none")
+        sample_ids = masked_batch.nonzero(as_tuple=True)[0]
+        p_mask = torch.stack(probabilities).reshape(batch_size)
+        loss_sums = torch.zeros(batch_size, dtype=token_loss.dtype, device=self.device)
+        loss_sums = loss_sums.scatter_add(0, sample_ids, token_loss / p_mask[sample_ids])
+        return loss_sums / torch.tensor(answer_lengths, device=self.device)
+
     def diffusion_loss(
         self,
         adapter: nn.Module,
@@ -1190,9 +1341,15 @@ class NemotronLanguageModel:
         window_mask: FeatureTensor,
         question: str,
         answer: str,
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
+        eps: float = 1e-3,
+        noise: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        embedding_args = (
+            {"event_encoding": event_encoding} if event_encoding is not None else {}
+        )
         embeddings, attention_mask, labels = self._embeddings(
-            adapter, features, window_mask, question, answer
+            adapter, features, window_mask, question, answer, **embedding_args
         )
         if labels is None:
             raise RuntimeError("Reference-answer labels were not constructed")
@@ -1200,10 +1357,9 @@ class NemotronLanguageModel:
         mask_id = self.model.config.mask_token_id
         if mask_id is None:
             raise RuntimeError("Nemotron does not define a diffusion mask token")
-        mask_probability = torch.rand((), device=self.device)
-        masked = torch.rand(answer_ids.shape, device=self.device) < mask_probability
+        p_mask, masked = self._diffusion_noise(answer_ids, eps, noise)
         if not masked.any():
-            masked[0, torch.randint(answer_ids.shape[1], (), device=self.device)] = True
+            return embeddings.float().sum() * 0
         noisy_ids = answer_ids.masked_fill(masked, mask_id)
         answer_length = answer_ids.shape[1]
         prefix = embeddings[:, :-answer_length, :]
@@ -1215,7 +1371,8 @@ class NemotronLanguageModel:
         outputs = self.model.encoder(inputs_embeds=inputs, use_cache=False)
         answer_hidden = outputs.last_hidden_state[:, -answer_length:, :]
         logits = self.model.diffusion_head(answer_hidden[masked]).float()
-        return F.cross_entropy(logits, answer_ids[masked])
+        token_loss = F.cross_entropy(logits, answer_ids[masked], reduction="none")
+        return (token_loss / p_mask).sum() / answer_ids.numel()
 
     @torch.inference_mode()
     def generate_diffusion(
@@ -1225,11 +1382,19 @@ class NemotronLanguageModel:
         window_mask: FeatureTensor,
         question: str,
         max_new_tokens: int = 128,
-        block_size: int = 16,
-        steps: int = 4,
+        block_size: int = 32,
+        steps: int | None = None,
+        threshold: float | None = 0.9,
+        temperature: float = 0.0,
     ) -> tuple[str, int, int]:
-        if max_new_tokens <= 0 or block_size <= 0 or steps <= 0:
-            raise ValueError("max_new_tokens, block_size, and steps must be positive")
+        if max_new_tokens <= 0 or block_size <= 0:
+            raise ValueError("max_new_tokens and block_size must be positive")
+        if steps is not None and steps <= 0:
+            raise ValueError("steps must be positive")
+        if threshold is not None and not 0.0 <= threshold <= 1.0:
+            raise ValueError("threshold must be in [0, 1]")
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError("temperature must be finite and non-negative")
         mask_id = self.model.config.mask_token_id
         if mask_id is None:
             raise RuntimeError("Nemotron does not define a diffusion mask token")
@@ -1238,38 +1403,136 @@ class NemotronLanguageModel:
         )
         prefix = embeddings[attention_mask.bool()].unsqueeze(0)
         embedding_layer = self.model.get_input_embeddings()
-        self._set_diffusion_attention(True)
-        generated = torch.empty((1, 0), dtype=torch.long, device=self.device)
+        generated = torch.full(
+            (1, max_new_tokens), mask_id, dtype=torch.long, device=self.device,
+        )
+        generated_length = 0
+        block_positions = torch.arange(block_size, device=self.device)
         eos_id = self.tokenizer.eos_token_id
         if eos_id is None:
             eos_id = self.model.config.eos_token_id
-        nfe = 0
-        while generated.shape[1] < max_new_tokens:
-            length = min(block_size, max_new_tokens - generated.shape[1])
-            block = torch.full((1, length), mask_id, dtype=torch.long, device=self.device)
-            for step in range(min(steps, length)):
-                context = torch.cat((generated, block), dim=1)
-                inputs = torch.cat((prefix, embedding_layer(context)), dim=1)
-                outputs = self.model.encoder(inputs_embeds=inputs, use_cache=False)
-                unresolved = block == mask_id
-                hidden = outputs.last_hidden_state[:, -length:, :][unresolved]
+
+        from transformers.cache_utils import DynamicCache
+
+        cache = DynamicCache()
+        prefix_length = prefix.shape[1]
+        generation_positions = torch.arange(
+            prefix_length, prefix_length + max_new_tokens, device=self.device,
+        )
+        self._set_diffusion_attention(False)
+        prefill_mask = torch.ones((1, prefix.shape[1]), dtype=torch.long, device=self.device)
+        cache_position = torch.arange(prefix_length, device=self.device)
+        prefill = self.model.encoder(
+            inputs_embeds=prefix,
+            attention_mask=prefill_mask,
+            position_ids=cache_position.unsqueeze(0),
+            cache_position=cache_position,
+            past_key_values=cache,
+            use_causal_mask=True,
+            use_cache=True,
+        )
+        seed_logits = self.model.diffusion_head(prefill.last_hidden_state[:, -1:, :]).squeeze(1)
+        seed_logits[:, mask_id] = -torch.inf
+        if temperature > 0:
+            next_token = torch.multinomial(
+                torch.softmax(seed_logits / temperature, dim=-1), num_samples=1
+            )
+        else:
+            next_token = seed_logits.argmax(dim=-1, keepdim=True)
+        self._set_diffusion_attention(True)
+        nfe = 1
+        while generated_length < max_new_tokens:
+            length = min(block_size, max_new_tokens - generated_length)
+            block = generated[:, generated_length:generated_length + length]
+            block[:, 0] = next_token[:, 0]
+            if eos_id is not None and int(next_token[0, 0]) == eos_id:
+                generated_length += 1
+                break
+            denoise_steps = length if steps is None else min(steps, length)
+            transfer_base = (length - 1) // denoise_steps
+            transfer_remainder = (length - 1) % denoise_steps
+            cache_position = generation_positions[generated_length:generated_length + length]
+            positions = block_positions[:length]
+            control = 0
+            for step in range(denoise_steps if length > 1 else 0):
+                unresolved = block[0] == mask_id
+                outputs = self.model.encoder(
+                    inputs_embeds=embedding_layer(block),
+                    past_key_values=cache,
+                    cache_position=cache_position,
+                    position_ids=cache_position.unsqueeze(0),
+                    use_cache=False,
+                )
+                nfe += 1
+                hidden = outputs.last_hidden_state[:, -length:, :].reshape(length, -1)
                 logits = self.model.diffusion_head(hidden).float()
                 logits[:, mask_id] = -torch.inf
-                probabilities = logits.softmax(dim=-1)
-                confidence, token_ids = probabilities.max(dim=-1)
-                remaining_steps = min(steps, length) - step
-                count = (confidence.numel() + remaining_steps - 1) // remaining_steps
-                selected = confidence.topk(count).indices
-                positions = unresolved.nonzero(as_tuple=False)[selected]
-                block[positions[:, 0], positions[:, 1]] = token_ids[selected]
-                nfe += 1
-            generated = torch.cat((generated, block), dim=1)
-            if eos_id is not None:
-                eos_positions = (generated[0] == eos_id).nonzero(as_tuple=False)
-                if eos_positions.numel():
-                    generated = generated[:, : int(eos_positions[0, 0]) + 1]
+                if temperature > 0:
+                    logits64 = logits.to(torch.float64)
+                    noise = torch.rand_like(logits64)
+                    gumbel_logits = logits64 - temperature * torch.log(
+                        -torch.log(noise.clamp_min(torch.finfo(torch.float64).tiny))
+                    )
+                    token_ids = gumbel_logits.argmax(dim=-1)
+                    confidence = F.softmax(logits64.float(), dim=-1).gather(
+                        -1, token_ids.unsqueeze(-1)
+                    ).squeeze(-1)
+                else:
+                    probabilities = logits.softmax(dim=-1)
+                    confidence, token_ids = probabilities.max(dim=-1)
+                scores = confidence.masked_fill(~unresolved, -torch.inf)
+                if step == denoise_steps - 1:
+                    selected = unresolved
+                elif threshold is not None:
+                    selected = unresolved & (confidence >= threshold)
+                    selected.scatter_(0, scores.argmax().reshape(1), True)
+                else:
+                    count = transfer_base + (step < transfer_remainder)
+                    selected = torch.zeros_like(unresolved)
+                    selected.scatter_(0, scores.topk(count).indices, True)
+                block[0].copy_(torch.where(selected, token_ids, block[0]))
+                unresolved = block[0] == mask_id
+                if eos_id is not None:
+                    first_eos = torch.where(block[0] == eos_id, positions, length).amin()
+                    pending = (unresolved & (positions < first_eos)).any()
+                    stop = torch.where(first_eos < length, first_eos + 1, 0)
+                    state = torch.where(pending, -1, stop)
+                else:
+                    state = -unresolved.any().long()
+                # One sampler-side host decision retains adaptive completion and early EOS.
+                control = int(state.item())
+                if control >= 0:
                     break
-        output_ids = generated[0].tolist()
+            if control < 0:
+                raise RuntimeError("Diffusion decoding left unresolved mask tokens in the completed block")
+            generated_length += control if control > 0 else length
+            if control > 0 or generated_length >= max_new_tokens:
+                break
+            self._set_diffusion_attention(False)
+            post_attention_mask = torch.ones(
+                (1, prefix_length + generated_length), dtype=torch.long, device=self.device
+            )
+            post = self.model.encoder(
+                inputs_embeds=embedding_layer(block),
+                attention_mask=post_attention_mask,
+                past_key_values=cache,
+                cache_position=cache_position,
+                position_ids=cache_position.unsqueeze(0),
+                use_causal_mask=True,
+                use_cache=True,
+            )
+            nfe += 1
+            next_seed_logits = self.model.diffusion_head(post.last_hidden_state[:, -1:, :]).squeeze(1)
+            next_seed_logits[:, mask_id] = -torch.inf
+            if temperature > 0:
+                next_token = torch.multinomial(
+                    torch.softmax(next_seed_logits / temperature, dim=-1), num_samples=1
+                )
+            else:
+                next_token = next_seed_logits.argmax(dim=-1, keepdim=True)
+            self._set_diffusion_attention(True)
+        self._use_causal_attention()
+        output_ids = generated[0, :generated_length].tolist()
         return self.tokenizer.decode(output_ids, skip_special_tokens=True).strip(), len(output_ids), nfe
 
     @torch.inference_mode()

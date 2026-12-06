@@ -214,14 +214,16 @@ class CLIPFeatureExtractor:
         inputs = torch.cat([pixels for pixels, _ in prepared])
         with torch.inference_mode():
             output = self.model(pixel_values=inputs.to(self.device, dtype=self.dtype))
-            encoded = output.last_hidden_state[:, 1:, :].cpu().to(torch.float16)
+            encoded = output.last_hidden_state[:, 1:, :].to(torch.float16)
         results = []
         offset = 0
         for pixels, mask in prepared:
             count = pixels.shape[0]
             features = torch.zeros(
-                self.max_windows, encoded.shape[1], encoded.shape[2], dtype=torch.float16
+                self.max_windows, encoded.shape[1], encoded.shape[2],
+                dtype=torch.float16, device=encoded.device,
             )
+            mask = mask.to(encoded.device)
             features[mask] = encoded[offset:offset + count]
             results.append((features, mask))
             offset += count
@@ -311,7 +313,8 @@ class CLIPFeatureCache(FeatureCache):
             if not cached and cache_file is not None and cache_file.is_file():
                 cached, features, mask = self._read_cache(cache_file)
             if cached:
-                results[index] = (features, mask)
+                device = getattr(self.clip_extractor, "device", torch.device("cpu"))
+                results[index] = (features.to(device), mask.to(device))
                 continue
             key = cache_file if cache_file is not None else event_file
             if key in misses:
@@ -327,7 +330,7 @@ class CLIPFeatureCache(FeatureCache):
             if cache_file is not None:
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 temporary_file = cache_file.with_suffix(f".{os.getpid()}.tmp")
-                torch.save({"features": result[0], "window_mask": result[1]}, temporary_file)
+                torch.save({"features": result[0].cpu(), "window_mask": result[1].cpu()}, temporary_file)
                 os.replace(temporary_file, cache_file)
             for index in indices:
                 results[index] = result

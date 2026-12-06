@@ -89,15 +89,42 @@ def _shuffle_windows(
     return shuffled_features, shuffled_mask, permutation.tolist()
 
 
+def _condition_losses(
+    lm: NemotronLanguageModel,
+    adapter: torch.nn.Module,
+    conditions: dict[str, tuple[FeatureTensor, FeatureTensor]],
+    question: str,
+    answer: str,
+    mode: str,
+    eps: float,
+    draws: int,
+) -> dict[str, float]:
+    if mode == "autoregressive":
+        return {
+            name: lm.loss(adapter, features, mask, question, answer).item()
+            for name, (features, mask) in conditions.items()
+        }
+    losses: dict[str, list[float]] = {name: [] for name in conditions}
+    for _ in range(draws):
+        noise = lm.sample_diffusion_noise(answer, eps=eps)
+        for name, (features, mask) in conditions.items():
+            losses[name].append(lm.diffusion_loss(
+                adapter, features, mask, question, answer, eps=eps, noise=noise,
+            ).item())
+    return {name: statistics.mean(values) for name, values in losses.items()}
+
+
 def run(args: argparse.Namespace) -> None:
     root = Path(args.data_root)
     test_file = Path(args.test_jsonl)
     checkpoint = Path(args.checkpoint)
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
     backend = config.get("backend", "f3")
-    if (backend not in ("f3", "clip", "f3-clip", "event-clip")
-            or config.get("mode", "autoregressive") != "autoregressive"):
-        raise ValueError("Grounding validation supports autoregressive F3, CLIP, F3-CLIP, and event-CLIP checkpoints")
+    mode = config.get("mode", "autoregressive")
+    if backend not in ("f3", "clip", "f3-clip", "event-clip"):
+        raise ValueError("Grounding validation supports F3, CLIP, F3-CLIP, and event-CLIP checkpoints")
+    if mode not in ("autoregressive", "diffusion"):
+        raise ValueError("Grounding validation supports autoregressive and diffusion checkpoints")
     fused_branch = {"f3-clip": "f3", "event-clip": "event"}.get(backend)
     if hashlib.sha256(test_file.read_bytes()).hexdigest() != config["test_sha256"]:
         raise ValueError("The fixed test file differs from the training checkpoint")
@@ -116,6 +143,10 @@ def run(args: argparse.Namespace) -> None:
         raise ValueError("count must be at least 2 and no greater than the validation set")
     if args.max_new_tokens <= 0:
         raise ValueError("max-new-tokens must be positive")
+    noise_draws = getattr(args, "diffusion_noise_draws", 4)
+    if noise_draws <= 0:
+        raise ValueError("diffusion-noise-draws must be positive")
+    diffusion_eps = config.get("diffusion_eps", 1e-3)
     validation = validation[:args.count]
     output = Path(args.output_dir)
     if output.exists():
@@ -148,46 +179,46 @@ def run(args: argparse.Namespace) -> None:
             features, mask = cache.get(example)
             swapped, swapped_mask = cache.get(validation[j])
             event_rms, text_rms = lm.embedding_rms(adapter, features, mask, example.question)
-            prediction, _, _ = lm.generate(
+            generate = lm.generate_diffusion if mode == "diffusion" else lm.generate
+            prediction, _, _ = generate(
                 adapter, features, mask, example.question, max_new_tokens=args.max_new_tokens
             )
-            matched_loss = lm.loss(adapter, features, mask, example.question, example.answer).item()
-            swapped_loss = lm.loss(
-                adapter, swapped, swapped_mask, example.question, example.answer
-            ).item()
-            zero_loss = lm.loss(
-                adapter, _zero_features(features), mask, example.question, example.answer
-            ).item()
+            conditions = {
+                "matched_loss": (features, mask),
+                "swapped_loss": (swapped, swapped_mask),
+                "zero_loss": (_zero_features(features), mask),
+            }
             temporal = _shuffle_windows(features, mask)
-            temporal_loss = (
-                lm.loss(adapter, temporal[0], temporal[1], example.question, example.answer).item()
-                if temporal is not None else None
+            if temporal is not None:
+                conditions["temporal_shuffled_loss"] = (temporal[0], temporal[1])
+            if fused_branch is not None:
+                if not (isinstance(features, tuple) and isinstance(mask, tuple)
+                        and isinstance(swapped, tuple) and isinstance(swapped_mask, tuple)):
+                    raise ValueError("Fused CLIP validation requires paired features and masks")
+                conditions[f"swapped_{fused_branch}_loss"] = (
+                    (swapped[0], features[1]), (swapped_mask[0], mask[1]),
+                )
+                conditions["swapped_clip_loss"] = (
+                    (features[0], swapped[1]), (mask[0], swapped_mask[1]),
+                )
+            losses = _condition_losses(
+                lm, adapter, conditions, example.question, example.answer,
+                mode, diffusion_eps, noise_draws,
             )
             row = {
                 "id": example.id, "event_data": example.event_data,
                 "swapped_event_data": validation[j].event_data,
                 "category": example.category or "validation",
                 "question": example.question, "reference": example.answer, "prediction": prediction,
-                "matched_loss": matched_loss, "swapped_loss": swapped_loss, "zero_loss": zero_loss,
-                "temporal_shuffled_loss": temporal_loss,
+                **losses,
+                "temporal_shuffled_loss": losses.get("temporal_shuffled_loss"),
                 "temporal_permutation": temporal[2] if temporal is not None else None,
                 "token_f1": _token_f1(prediction, example.answer),
                 "event_embedding_rms": event_rms, "text_embedding_rms": text_rms,
                 "event_to_text_rms_ratio": event_rms / text_rms,
             }
             if fused_branch is not None:
-                if not (isinstance(features, tuple) and isinstance(mask, tuple)
-                        and isinstance(swapped, tuple) and isinstance(swapped_mask, tuple)):
-                    raise ValueError("Fused CLIP validation requires paired features and masks")
-                row[f"swapped_{fused_branch}_loss"] = lm.loss(
-                    adapter, (swapped[0], features[1]), (swapped_mask[0], mask[1]),
-                    example.question, example.answer,
-                ).item()
-                row["swapped_clip_loss"] = lm.loss(
-                    adapter, (features[0], swapped[1]), (mask[0], swapped_mask[1]),
-                    example.question, example.answer,
-                ).item()
-                row["swapped_both_loss"] = swapped_loss
+                row["swapped_both_loss"] = losses["swapped_loss"]
             if class_indices:
                 correct = _class_correct(adapter, class_indices, example.event_data, features, mask, device)
                 row["class_top1"] = correct[0] if correct is not None else None
@@ -199,6 +230,10 @@ def run(args: argparse.Namespace) -> None:
                 print(f"validation {i + 1}/{len(validation)}", flush=True)
     metrics = {
         "examples": len(rows),
+        "mode": mode,
+        "diffusion_noise_draws": noise_draws if mode == "diffusion" else None,
+        "diffusion_eps": diffusion_eps if mode == "diffusion" else None,
+        "diffusion_loss_normalization": "eligible_answer_tokens" if mode == "diffusion" else None,
         "validation_ids_sha256": digest,
         "matched_loss": statistics.mean(row["matched_loss"] for row in rows),
         "swapped_loss": statistics.mean(row["swapped_loss"] for row in rows),
@@ -253,6 +288,7 @@ def main() -> None:
     parser.add_argument("--test-count", type=int, default=100)
     parser.add_argument("--validation-data-root", default=None)
     parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--diffusion-noise-draws", type=int, default=4)
     parser.add_argument("--device", default=None)
     run(parser.parse_args())
 

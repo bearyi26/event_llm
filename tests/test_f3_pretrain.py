@@ -220,6 +220,38 @@ def test_f3_feature_storage_is_float16_and_preserves_gradients(batched):
     assert frozen_features.dtype == torch.float16
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("batched", [False, True])
+def test_frozen_f3_keeps_extracted_features_on_gpu_by_default(tmp_path, batched):
+    extractor = F3FeatureExtractor.__new__(F3FeatureExtractor)
+    extractor.device = torch.device("cuda:0")
+    extractor.trainable, extractor.polarity_features = False, False
+    extractor.max_windows, extractor.window_ms, extractor.pool_size = 2, 20, 2
+    extractor.model_name = "f3-device-test"
+    extractor._window_features = lambda points, counts, region: (
+        torch.ones(2, 2, 1, device=extractor.device), region,
+    )
+    extractor._window_features_batch = lambda points, counts, regions: (
+        torch.ones(len(regions), 2, 2, 1, device=extractor.device), regions,
+    )
+    prepared = [(0, np.zeros((1, 4), dtype=np.float32), None)]
+    features, mask = (
+        extractor.extract_prepared_batch([prepared], 2)[0]
+        if batched else extractor.extract_prepared(prepared)
+    )
+    assert features.device == mask.device == extractor.device
+    assert mask.tolist() == [True, False]
+    extractor.extract = lambda path: (features, mask)
+    (tmp_path / "event_npy").mkdir()
+    (tmp_path / "event_npy" / "event.npy").touch()
+    example = Example("0", "event.npy", "q", "a")
+    cache = FeatureCache(extractor, tmp_path, tmp_path / "cache")
+    fresh, cached = cache.get(example), cache.get(example)
+    assert all(tensor.device == extractor.device for tensor in (*fresh, *cached))
+    payload = torch.load(next((tmp_path / "cache").glob("*.pt")), weights_only=True)
+    assert payload["features"].device.type == payload["window_mask"].device.type == "cpu"
+
+
 def test_compiled_window_batch_can_import_hub_encoder(tmp_path, monkeypatch):
     import importlib.util
     import sys

@@ -295,11 +295,14 @@ def test_clip_batched_extraction_matches_individual_windows():
         assert torch.equal(mask, expected_mask)
 
 
-def test_clip_real_preprocessing_and_batched_encoder_match_sequential(tmp_path):
+@pytest.mark.parametrize("device", ["cpu", pytest.param(
+    "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+)])
+def test_clip_real_preprocessing_and_batched_encoder_match_sequential(tmp_path, device):
     from transformers import CLIPImageProcessor, CLIPVisionConfig, CLIPVisionModel
 
     extractor = baselines.CLIPFeatureExtractor.__new__(baselines.CLIPFeatureExtractor)
-    extractor.device, extractor.dtype = torch.device("cpu"), torch.float32
+    extractor.device, extractor.dtype = torch.device("cuda:0" if device == "cuda" else device), torch.float32
     extractor.window_ms, extractor.max_windows = 20, 3
     extractor.processor = CLIPImageProcessor(
         size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32},
@@ -307,7 +310,7 @@ def test_clip_real_preprocessing_and_batched_encoder_match_sequential(tmp_path):
     extractor.model = CLIPVisionModel(CLIPVisionConfig(
         image_size=32, patch_size=16, hidden_size=16, intermediate_size=32,
         num_hidden_layers=1, num_attention_heads=4,
-    )).eval()
+    )).to(device).eval()
     paths = [tmp_path / "a.npy", tmp_path / "b.npy"]
     for path, times in zip(paths, ([0, 1000, 41000], [0, 1000]), strict=True):
         np.save(path, {
@@ -322,8 +325,32 @@ def test_clip_real_preprocessing_and_batched_encoder_match_sequential(tmp_path):
     sequential = [extractor.extract(path) for path in paths]
     batched = extractor.extract_prepared_batch(prepared)
     for (features, mask), (expected, expected_mask) in zip(batched, sequential, strict=True):
+        assert features.device == extractor.device and mask.device == extractor.device
         torch.testing.assert_close(features, expected, rtol=2e-3, atol=2e-3)
         assert torch.equal(mask, expected_mask)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_clip_cache_keeps_live_features_on_gpu_and_disk_payload_on_cpu(tmp_path):
+    extractor = baselines.CLIPFeatureExtractor.__new__(baselines.CLIPFeatureExtractor)
+    extractor.device, extractor.dtype = torch.device("cuda:0"), torch.float32
+    extractor.model_name, extractor.window_ms = "clip-device-test", 20
+    extractor.max_windows, extractor.pool_size = 2, 2
+    extractor.prepare = lambda path: (torch.ones(1, 1, 1, 1), torch.tensor([True, False]))
+    extractor.model = lambda pixel_values: SimpleNamespace(
+        last_hidden_state=torch.ones(1, 4, 2, device=extractor.device),
+    )
+    (tmp_path / "event_npy").mkdir()
+    (tmp_path / "event_npy" / "event.npy").touch()
+    example = Example("0", "event.npy", "q", "a")
+    cache = baselines.CLIPFeatureCache(extractor, tmp_path, tmp_path / "cache")
+    fresh = cache.get(example)
+    with cache.prefetch([example], workers=1):
+        cached = cache.get(example)
+    assert all(tensor.device == extractor.device for tensor in (*fresh, *cached))
+    torch.testing.assert_close(fresh[0], cached[0])
+    payload = torch.load(next((tmp_path / "cache").glob("*.pt")), weights_only=True)
+    assert payload["features"].device.type == payload["window_mask"].device.type == "cpu"
 
 
 def test_clip_cache_prefetch_batches_misses_preserves_order_and_reuses_cache(tmp_path):
@@ -1348,9 +1375,328 @@ def test_diffusion_masks_answers_and_denoises_in_fixed_steps() -> None:
         )
 
     lm._embeddings = inputs
-    loss = lm.diffusion_loss(None, None, None, "q", "a")
+    loss = lm.diffusion_loss(
+        None, None, None, "q", "a",
+        noise=(torch.tensor(0.5), torch.tensor([[True, False]])),
+    )
     assert torch.isfinite(loss)
     assert seen[-1].shape == (1, 4, 4)
-    text, tokens, nfe = lm.generate_diffusion(None, None, None, "q", 5, 3, 2)
-    assert (text, tokens, nfe) == ("[3, 3, 3, 3, 3]", 5, 4)
+    text, tokens, nfe = lm.generate_diffusion(
+        None, None, None, "q", 5, 3, 2, threshold=None
+    )
+    assert (text, tokens, nfe) == ("[3, 3, 3, 3, 3]", 5, len(seen) - 1)
+
+
+@pytest.mark.parametrize("answer_length, masked_count", [(4, 2), (8, 4)])
+def test_diffusion_loss_normalizes_by_eligible_answer_tokens(answer_length, masked_count):
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device = torch.device("cpu")
+    embedding = torch.nn.Embedding(8, 4)
+    prefix = torch.ones(1, 2, 4, requires_grad=True)
+    labels = torch.cat((torch.full((1, 2), -100), torch.ones(1, answer_length, dtype=torch.long)), dim=1)
+    lm._embeddings = lambda *args, **kwargs: (
+        torch.cat((prefix, embedding(labels[:, 2:])), dim=1),
+        torch.ones_like(labels), labels,
+    )
+
+    class Encoder:
+        layers = []
+
+        def __call__(self, **kwargs):
+            return SimpleNamespace(last_hidden_state=kwargs["inputs_embeds"])
+
+    lm.model = SimpleNamespace(
+        config=SimpleNamespace(mask_token_id=7),
+        encoder=Encoder(),
+        diffusion_head=lambda hidden: hidden[:, :1].expand(-1, 8),
+        get_input_embeddings=lambda: embedding,
+    )
+    mask = torch.arange(answer_length)[None, :] < masked_count
+    loss = lm.diffusion_loss(None, None, None, "q", "a", noise=(torch.tensor(0.5), mask))
+    assert loss.item() == pytest.approx(np.log(8))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_diffusion_zero_mask_sample_returns_differentiable_zero_without_forcing_tokens(monkeypatch, dtype):
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device = torch.device("cpu")
+    embeddings = torch.full((1, 3, 4), 10000.0, dtype=dtype, requires_grad=True)
+    lm._embeddings = lambda *args, **kwargs: (
+        embeddings, torch.ones(1, 3), torch.tensor([[-100, 1, 2]]),
+    )
+    lm.model = SimpleNamespace(config=SimpleNamespace(mask_token_id=7))
+    monkeypatch.setattr(
+        torch, "rand", lambda shape, **kwargs: torch.zeros(()) if shape == () else torch.ones(shape) * 0.5,
+    )
+    loss = lm.diffusion_loss(None, None, None, "q", "a")
+    assert loss.item() == 0
+    loss.backward()
+    assert torch.equal(embeddings.grad, torch.zeros_like(embeddings))
+
+
+def _diffusion_decoding_model(high_confidence=True, eos_id=None):
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device = torch.device("cpu")
+    lm.tokenizer = SimpleNamespace(eos_token_id=eos_id, decode=lambda ids, **kwargs: str(ids))
+    embedding = torch.nn.Embedding(8, 4)
+    head = torch.nn.Linear(4, 8)
+    with torch.no_grad():
+        head.weight.zero_()
+        head.bias.zero_()
+        head.bias[3] = 10 if high_confidence else 0
+    calls = []
+    attention = SimpleNamespace(diffusion_lm=False)
+
+    class Encoder:
+        layers = [SimpleNamespace(self_attn=attention)]
+
+        def __call__(self, *, inputs_embeds, past_key_values, cache_position,
+                     position_ids, use_cache, **kwargs):
+            cached_length = past_key_values.get_seq_length()
+            length = inputs_embeds.shape[1]
+            assert cache_position.tolist() == list(range(cached_length, cached_length + length))
+            assert torch.equal(position_ids, cache_position.unsqueeze(0))
+            calls.append((length, cached_length, use_cache, attention.diffusion_lm))
+            if use_cache:
+                assert not attention.diffusion_lm
+                assert kwargs["use_causal_mask"]
+                keys = torch.zeros(1, 1, length, 1)
+                past_key_values.update(keys, keys, 0)
+            else:
+                assert attention.diffusion_lm
+            return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+    lm.model = SimpleNamespace(
+        config=SimpleNamespace(mask_token_id=7, eos_token_id=eos_id),
+        encoder=Encoder(), diffusion_head=head, get_input_embeddings=lambda: embedding,
+    )
+    lm._embeddings = lambda *args: (
+        torch.ones(1, 3, 4), torch.tensor([[True, False, True]]), None,
+    )
+    return lm, calls
+
+
+@pytest.mark.parametrize(
+    "high_confidence, steps, max_tokens, expected_calls",
+    [(True, None, 64, 4), (False, None, 32, 32), (False, 4, 32, 5)],
+)
+def test_diffusion_adaptive_decoding_resolves_masks_and_counts_cached_forwards(
+    high_confidence, steps, max_tokens, expected_calls,
+):
+    lm, calls = _diffusion_decoding_model(high_confidence)
+    text, tokens, nfe = lm.generate_diffusion(
+        None, None, None, "q", max_new_tokens=max_tokens, steps=steps,
+    )
+    assert tokens == max_tokens
+    assert "7" not in text
+    assert nfe == len(calls) == expected_calls
+    assert calls[0] == (2, 0, True, False)
+    assert all(length == 32 for length, _, _, _ in calls[1:])
+    if max_tokens == 64:
+        assert calls[1:] == [
+            (32, 2, False, True), (32, 2, True, False), (32, 34, False, True),
+        ]
+
+
+def test_diffusion_seeded_eos_stops_without_unnecessary_forward():
+    lm, calls = _diffusion_decoding_model(eos_id=3)
+    assert lm.generate_diffusion(None, None, None, "q") == ("[3]", 1, 1)
+    assert len(calls) == 1
+
+
+def test_diffusion_uses_fixed_head_shapes_and_reuses_output_storage():
+    lm, calls = _diffusion_decoding_model(high_confidence=False)
+    head_shapes, storage_pointers = [], []
+    embedding = lm.model.get_input_embeddings()
+    embedding_hook = embedding.register_forward_pre_hook(
+        lambda module, args: storage_pointers.append(args[0].untyped_storage().data_ptr()),
+    )
+    head_hook = lm.model.diffusion_head.register_forward_pre_hook(
+        lambda module, args: head_shapes.append(args[0].shape),
+    )
+    try:
+        _, tokens, nfe = lm.generate_diffusion(
+            None, None, None, "q", max_new_tokens=35, block_size=32, steps=4,
+        )
+    finally:
+        embedding_hook.remove()
+        head_hook.remove()
+    assert tokens == 35 and nfe == len(calls)
+    assert len(set(storage_pointers)) == 1
+    denoising_shapes = [shape for shape in head_shapes if len(shape) == 2]
+    assert denoising_shapes[:4] == [torch.Size([32, 4])] * 4
+    assert denoising_shapes[4:] == [torch.Size([3, 4])] * 2
+
+
+def test_diffusion_waits_for_masks_before_eos_but_discards_unresolved_tail():
+    lm, calls = _diffusion_decoding_model(eos_id=3)
+
+    def head(hidden):
+        logits = torch.zeros(*hidden.shape[:-1], 8)
+        if hidden.ndim == 2:
+            logits[2, 3] = 10
+        return logits
+
+    lm.model.diffusion_head = head
+    text, tokens, nfe = lm.generate_diffusion(None, None, None, "q", max_new_tokens=8)
+    assert (text, tokens, nfe) == ("[0, 0, 3]", 3, 3)
+    assert len(calls) == 3
+
+
+def test_diffusion_temperature_magnitude_changes_denoising_sample(monkeypatch):
+    lm, _ = _diffusion_decoding_model()
+    with torch.no_grad():
+        lm.model.diffusion_head.bias.fill_(-10)
+        lm.model.diffusion_head.bias[3] = 0.2
+        lm.model.diffusion_head.bias[4] = 0
+    monkeypatch.setattr(torch, "multinomial", lambda *args, **kwargs: torch.tensor([[3]]))
+
+    def noise(logits):
+        values = torch.full_like(logits, 0.4)
+        values[:, 4] = 0.9
+        return values
+
+    monkeypatch.setattr(torch, "rand_like", noise)
+    cold = lm.generate_diffusion(None, None, None, "q", max_new_tokens=2, temperature=0.01)
+    hot = lm.generate_diffusion(None, None, None, "q", max_new_tokens=2, temperature=1)
+    assert cold[0] == "[3, 3]"
+    assert hot[0] == "[3, 4]"
+
+
+def _batched_diffusion_model():
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device, lm.dtype = torch.device("cpu"), torch.float32
+    config = SimpleNamespace(_attn_implementation="sdpa", mask_token_id=15)
+
+    class Attention(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = config
+            self.diffusion_lm = False
+            self.qkv = torch.nn.Linear(4, 12)
+
+        def forward(self, hidden, **kwargs):
+            query, key, value = self.qkv(hidden).chunk(3, dim=-1)
+            return ALL_ATTENTION_FUNCTIONS[config._attn_implementation](
+                self, query[:, None], key[:, None], value[:, None],
+                None, is_causal=False, **kwargs,
+            )[0].flatten(2)
+
+    class Encoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = config
+            self.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+            for layer in self.layers:
+                layer.self_attn = Attention()
+            self.calls = 0
+            self.perturb_padding = False
+            self.fail = False
+
+        def forward(self, inputs_embeds, **kwargs):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("encoder failure")
+            hidden = inputs_embeds
+            padding_mask = kwargs.get("diffusion_padding_mask")
+            if self.perturb_padding:
+                hidden = hidden.masked_fill(~padding_mask[:, :, None], 10000)
+            for layer in self.layers:
+                assert layer.self_attn.diffusion_lm
+                hidden = hidden + layer.self_attn(
+                    hidden, **({"diffusion_padding_mask": padding_mask} if padding_mask is not None else {}),
+                )
+            return SimpleNamespace(last_hidden_state=hidden)
+
+    embedding = torch.nn.Embedding(16, 4).requires_grad_(False)
+    lm.model = SimpleNamespace(
+        config=config, encoder=Encoder().eval().requires_grad_(False),
+        diffusion_head=torch.nn.Linear(4, 16).requires_grad_(False),
+        get_input_embeddings=lambda: embedding,
+    )
+    lm._prompt_ids = lambda q: torch.tensor([[1]] if q == "short" else [[1, 2, 3]])
+    lm._answer_ids = lambda a: torch.tensor([[4, 5]] if a == "short" else [[4, 5, 6]])
+    return lm
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 8])
+def test_batched_diffusion_matches_single_losses_and_gradients(batch_size):
+    lm = _batched_diffusion_model()
+
+    class Adapter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = torch.nn.Linear(3, 4)
+
+        def forward(self, features, mask):
+            return self.projection(features), mask
+
+    batch_adapter = Adapter()
+    single_adapter = copy.deepcopy(batch_adapter)
+    features = torch.randn(batch_size, 3, 3)
+    masks = torch.tensor([[True, False, False], [True, True, True]] * batch_size)[:batch_size]
+    questions = ["short", "long"] * batch_size
+    answers = ["long", "short"] * batch_size
+    questions, answers = questions[:batch_size], answers[:batch_size]
+    noises = []
+    for i, answer in enumerate(answers):
+        mask = torch.ones_like(lm._answer_ids(answer), dtype=torch.bool)
+        if i == 1:
+            mask.zero_()
+        noises.append((torch.tensor(0.2 + i * 0.05), mask))
+    batch_losses = lm.batch_diffusion_losses(
+        batch_adapter, features, masks, questions, answers, noises=noises,
+    )
+    assert lm.model.encoder.calls == 1
+    single_losses = torch.stack([
+        lm.diffusion_loss(single_adapter, features[i], masks[i], questions[i], answers[i], noise=noises[i])
+        for i in range(batch_size)
+    ])
+    torch.testing.assert_close(batch_losses, single_losses)
+    batch_losses.mean().backward()
+    single_losses.mean().backward()
+    torch.testing.assert_close(batch_adapter.projection.weight.grad, single_adapter.projection.weight.grad)
+    torch.testing.assert_close(batch_adapter.projection.bias.grad, single_adapter.projection.bias.grad)
+    if batch_size > 1:
+        assert batch_losses[1].item() == 0
+
+
+def test_batched_diffusion_padding_isolation_and_precomputed_encoding():
+    lm = _batched_diffusion_model()
+    encoding = (torch.randn(2, 3, 4, requires_grad=True), torch.tensor([[True, False, False], [True, True, True]]))
+    features, masks = torch.ones(2, 3, 3), encoding[1]
+    noises = [(torch.tensor(0.5), torch.ones(1, 2, dtype=torch.bool))] * 2
+    kwargs = dict(event_encoding=encoding, noises=noises)
+    reference = lm.batch_diffusion_losses(
+        None, features, masks, ["short", "long"], ["short", "short"], **kwargs,
+    )
+    lm.model.encoder.perturb_padding = True
+    perturbed = lm.batch_diffusion_losses(
+        None, features, masks, ["short", "long"], ["short", "short"], **kwargs,
+    )
+    torch.testing.assert_close(reference, perturbed)
+    assert lm.model.encoder.config._attn_implementation == "sdpa"
+    assert all(not layer.self_attn.diffusion_lm for layer in lm.model.encoder.layers)
+    lm.model.encoder.fail = True
+    with pytest.raises(RuntimeError, match="encoder failure"):
+        lm.batch_diffusion_losses(None, features, masks, ["short"] * 2, ["short"] * 2, **kwargs)
+    assert lm.model.encoder.config._attn_implementation == "sdpa"
+    assert all(not layer.self_attn.diffusion_lm for layer in lm.model.encoder.layers)
+
+
+def test_batched_diffusion_all_zero_masks_returns_differentiable_zeros():
+    lm = _batched_diffusion_model()
+    event_embeddings = torch.randn(2, 3, 4, requires_grad=True)
+    masks = torch.ones(2, 3, dtype=torch.bool)
+    losses = lm.batch_diffusion_losses(
+        None, torch.ones(2, 3, 3), masks, ["short"] * 2, ["short"] * 2,
+        event_encoding=(event_embeddings, masks),
+        noises=[(torch.tensor(0.5), torch.zeros(1, 2, dtype=torch.bool))] * 2,
+    )
+    torch.testing.assert_close(losses, torch.zeros(2))
+    losses.mean().backward()
+    torch.testing.assert_close(event_embeddings.grad, torch.zeros_like(event_embeddings))
+    assert lm.model.encoder.calls == 0
 

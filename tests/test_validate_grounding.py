@@ -6,11 +6,48 @@ import pytest
 import torch
 
 from event_llm import validate_grounding
+
+
+def test_diffusion_grounding_reuses_noise_for_every_condition_and_averages_draws():
+    draws = []
+    calls = []
+
+    class Model:
+        def sample_diffusion_noise(self, answer, eps):
+            assert eps == 0.02
+            noise = (torch.tensor(0.2 + len(draws) * 0.1), torch.tensor([[True, False]]))
+            draws.append(noise)
+            return noise
+
+        def diffusion_loss(self, adapter, features, mask, question, answer, eps, noise):
+            calls.append(noise)
+            assert eps == 0.02
+            return features.sum() + noise[0]
+
+    mask = torch.tensor([True])
+    conditions = {
+        "matched": (torch.tensor([1.0]), mask),
+        "swapped": (torch.tensor([2.0]), mask),
+        "zero": (torch.tensor([0.0]), mask),
+        "swapped_f3": (torch.tensor([3.0]), mask),
+        "swapped_clip": (torch.tensor([4.0]), mask),
+        "temporal": (torch.tensor([5.0]), mask),
+    }
+    losses = validate_grounding._condition_losses(
+        Model(), None, conditions, "q", "a", "diffusion", 0.02, 3,
+    )
+    assert len(draws) == 3
+    assert len(calls) == 18
+    for i, noise in enumerate(draws):
+        assert all(call is noise for call in calls[i * 6:(i + 1) * 6])
+    assert losses["matched"] == pytest.approx(1.3)
+    assert losses["swapped"] - losses["matched"] == pytest.approx(1)
 from event_llm.data import Example
 from event_llm.models import GroundedEventAdapter, ResamplerEventAdapter
 
 
-def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["autoregressive", "diffusion"])
+def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path, monkeypatch, mode):
     examples = [
         Example("0", "a.npy", "question", "answer"),
         Example("1", "event_npy/a.npy", "question", "answer"),
@@ -22,7 +59,7 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     config = {
-        "backend": "f3", "mode": "autoregressive", "lm_model": "model",
+        "backend": "f3", "mode": mode, "lm_model": "model",
         "test_sha256": hashlib.sha256(test_file.read_bytes()).hexdigest(),
         "validation_ids_sha256": digest, "train_limit": 3, "validation_limit": 3,
         "validation_fraction": 0.05, "seed": 42,
@@ -46,7 +83,16 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
         def generate(self, adapter, features, mask, question, max_new_tokens):
             return ("answer" if features.item() == 1 else "other"), 1, 1
 
+        def generate_diffusion(self, adapter, features, mask, question, max_new_tokens):
+            return ("answer" if features.item() == 1 else "other"), 1, 1
+
         def loss(self, adapter, features, mask, question, answer):
+            return features[0]
+
+        def sample_diffusion_noise(self, answer, eps):
+            return torch.tensor(eps), torch.tensor([[True]])
+
+        def diffusion_loss(self, adapter, features, mask, question, answer, eps, noise):
             return features[0]
 
         def embedding_rms(self, adapter, features, mask, question):
@@ -80,6 +126,9 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
     assert metrics["mean_event_to_text_rms_ratio"] == pytest.approx(0.5)
     assert metrics["temporal_shuffled_examples"] == 0
     assert metrics["temporal_shuffled_loss"] is None
+    if mode == "diffusion":
+        assert metrics["diffusion_noise_draws"] == 4
+        assert metrics["diffusion_loss_normalization"] == "eligible_answer_tokens"
     with pytest.raises(FileExistsError):
         validate_grounding.run(args)
     test_file.write_text("different")

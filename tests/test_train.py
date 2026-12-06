@@ -57,6 +57,47 @@ def test_batch_loss_requests_features_together_when_supported():
     assert torch.isfinite(loss)
 
 
+def test_batched_diffusion_loss_uses_one_language_model_batch():
+    class DiffusionCache(Cache):
+        pass
+
+    class DiffusionLanguageModel(LanguageModel):
+        def __init__(self):
+            self.calls = 0
+            self.device = torch.device("cpu")
+
+        def batch_diffusion_loss(self, adapter, features, mask, questions, answers, eps=1e-3):
+            self.calls += 1
+            assert features.shape[0] == len(questions) == len(answers) == 2
+            return features.square().mean()
+
+    examples = [Example(str(i), f"{i}.npy", "question", "answer") for i in range(2)]
+    cache = DiffusionCache()
+    lm = DiffusionLanguageModel()
+    loss = train._batch_loss(examples, cache, lm, torch.nn.Linear(1, 1), "diffusion")
+    assert lm.calls == 1
+    assert torch.isfinite(loss)
+
+
+def test_diffusion_validation_receives_configured_eps(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    calls = []
+
+    def batch_diffusion_loss(self, adapter, features, mask, questions, answers, eps):
+        calls.append((adapter.training, eps))
+        return self.batch_loss(adapter, features, mask, questions, answers)
+
+    monkeypatch.setattr(LanguageModel, "batch_diffusion_loss", batch_diffusion_loss, raising=False)
+    args = _args(tmp_path, "diffusion")
+    args.mode, args.epochs, args.diffusion_eps = "diffusion", 1, 0.02
+    train.run_training(args)
+    assert any(training for training, _ in calls)
+    assert any(not training for training, _ in calls)
+    assert all(eps == 0.02 for _, eps in calls)
+
+
 def test_cosine_schedule_updates_per_optimizer_step_and_logs_actual_rate(tmp_path, monkeypatch):
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
@@ -403,12 +444,37 @@ def test_f3_grounding_can_be_explicitly_enabled(tmp_path: Path, monkeypatch) -> 
     assert config["grounding_margin"] == pytest.approx(0.2)
 
 
-@pytest.mark.parametrize(("backend", "mode"), [("f3", "diffusion"), ("voxel", "autoregressive")])
+@pytest.mark.parametrize(
+    ("backend", "mode"),
+    [("f3", "diffusion"), ("f3-clip", "diffusion"), ("voxel", "autoregressive")],
+)
 def test_grounding_defaults_preserve_other_training_modes(tmp_path: Path, monkeypatch, backend: str, mode: str) -> None:
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
     _configure_fakes(monkeypatch.setattr)
-    monkeypatch.setattr(LanguageModel, "diffusion_loss", LanguageModel.loss, raising=False)
+    def batch_diffusion_loss(self, adapter, features, mask, questions, answers, eps=1e-3):
+        return self.batch_loss(adapter, features, mask, questions, answers)
+    monkeypatch.setattr(LanguageModel, "batch_diffusion_loss", batch_diffusion_loss, raising=False)
+    if backend == "f3-clip":
+        class FusedCache(Cache):
+            def get(self, example):
+                if self.pending is not None:
+                    assert self.pending.pop(0) == example
+                f3_features = torch.zeros(1, 3, 640, 480, 32)
+                clip_features = torch.zeros(1, 3, 49, 768)
+                f3_mask = torch.ones(1, 3, dtype=torch.bool)
+                clip_mask = torch.ones(1, 3, dtype=torch.bool)
+                return (f3_features, clip_features), (f3_mask, clip_mask)
+        monkeypatch.setattr(train, "FeatureCache", FusedCache)
+        class FusedAdapter(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(1))
+            def forward(self, features):
+                if isinstance(features, tuple):
+                    features = features[0]
+                return features.square().mean(dim=-1) * self.weight
+        monkeypatch.setattr(train, "build_adapter", lambda config: FusedAdapter())
     args = _args(tmp_path, "other")
     args.backend, args.mode = backend, mode
     args.micro_batch_size = None
@@ -1166,7 +1232,8 @@ def test_resampler_class_loss_trains_shared_features_and_skips_unlabeled() -> No
 
 
 @pytest.mark.parametrize("backend", ["clip", "f3-clip"])
-def test_clip_batch_loss_combines_language_and_classification(backend):
+@pytest.mark.parametrize("mode", ["autoregressive", "diffusion"])
+def test_clip_batch_loss_combines_language_and_classification(backend, mode):
     from event_llm.models import ResamplerEventAdapter
 
     examples = [
@@ -1188,6 +1255,10 @@ def test_clip_batch_loss_combines_language_and_classification(backend):
                 event_encoding = adapter(features, masks)
             return event_encoding[0].square().mean()
 
+        def batch_diffusion_loss(self, adapter, features, masks, questions, answers,
+                                 event_encoding=None, eps=1e-3):
+            return self.batch_loss(adapter, features, masks, questions, answers, event_encoding)
+
     adapter = ResamplerEventAdapter(
         feature_dim=4 if backend == "f3-clip" else 0,
         clip_feature_dim=6, lm_hidden_size=12, max_windows=1, pool_size=2,
@@ -1203,12 +1274,13 @@ def test_clip_batch_loss_combines_language_and_classification(backend):
         batched_masks = torch.stack([masks, masks])
     embeddings, _, logits = adapter.forward_with_classification(batched_features, batched_masks)
     assert embeddings.shape == (2, 128, 12) and logits.shape == (2, 1000)
-    expected = embeddings.square().mean() + 0.2 * torch.nn.functional.cross_entropy(
+    class_weight = 0.3 if mode == "diffusion" else 0.2
+    expected = embeddings.square().mean() + class_weight * torch.nn.functional.cross_entropy(
         logits[:1], torch.tensor([0]), reduction="sum",
     ) / 2
     loss = train._batch_loss(
-        examples, FusedCache(), Model(), adapter, "autoregressive",
-        event_class_loss_weight=0.2, event_class_indices={"n00000001": 0},
+        examples, FusedCache(), Model(), adapter, mode,
+        event_class_loss_weight=class_weight, event_class_indices={"n00000001": 0},
     )
     torch.testing.assert_close(loss, expected)
     loss.backward()
@@ -1218,8 +1290,8 @@ def test_clip_batch_loss_combines_language_and_classification(backend):
     adapter.zero_grad(set_to_none=True)
     unlabeled = [examples[1], examples[1]]
     unlabeled_loss = train._batch_loss(
-        unlabeled, FusedCache(), Model(), adapter, "autoregressive",
-        event_class_loss_weight=0.2, event_class_indices={"n00000001": 0},
+        unlabeled, FusedCache(), Model(), adapter, mode,
+        event_class_loss_weight=class_weight, event_class_indices={"n00000001": 0},
     )
     unlabeled_loss.backward()
     assert adapter.event_classifier.weight.grad is None

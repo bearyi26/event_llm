@@ -116,6 +116,7 @@ def run_evaluation(args: Any) -> None:
                     max_new_tokens=args.max_new_tokens,
                     block_size=args.diffusion_block_size,
                     steps=args.diffusion_steps,
+                    threshold=getattr(args, "diffusion_confidence_threshold", 0.9),
                 )
             else:
                 answer, generated_tokens, nfe = language_model.generate(
@@ -159,6 +160,9 @@ def run_evaluation(args: Any) -> None:
         "max_new_tokens": args.max_new_tokens,
         "diffusion_block_size": args.diffusion_block_size if mode == "diffusion" else None,
         "diffusion_steps": args.diffusion_steps if mode == "diffusion" else None,
+        "diffusion_confidence_threshold": (
+            getattr(args, "diffusion_confidence_threshold", 0.9) if mode == "diffusion" else None
+        ),
         "mean_event_processing_seconds": _mean(
             [row["event_processing_seconds"] for row in predictions]
         ),

@@ -106,6 +106,7 @@ def _batch_loss(
     grounding_margin: float = 0.1,
     event_class_loss_weight: float = 0.0,
     event_class_indices: dict[str, int] | None = None,
+    diffusion_eps: float = 1e-3,
 ) -> torch.Tensor:
     get_many = getattr(feature_cache, "get_many", None)
     items = get_many(examples) if get_many is not None else [feature_cache.get(example) for example in examples]
@@ -129,11 +130,15 @@ def _batch_loss(
             event_encoding = (embeddings, event_mask)
             class_loss = F.cross_entropy(logits[labeled], targets[labeled], reduction="sum")
     encoding_args = {"event_encoding": event_encoding} if event_encoding is not None else {}
-    if len(examples) == 1:
-        loss_fn = language_model.diffusion_loss if mode == "diffusion" else language_model.loss
-        loss = loss_fn(adapter, *items[0], questions[0], answers[0], **encoding_args)
-    elif mode != "autoregressive":
-        raise ValueError("Micro-batches larger than one require autoregressive mode")
+    if mode == "diffusion":
+        loss = language_model.batch_diffusion_loss(
+            adapter, features, masks, questions, answers,
+            eps=diffusion_eps, **encoding_args,
+        )
+    elif len(examples) == 1:
+        loss = language_model.loss(
+            adapter, *items[0], questions[0], answers[0], **encoding_args
+        )
     elif not grounding_loss_weight:
         loss = language_model.batch_loss(adapter, features, masks, questions, answers, **encoding_args)
     else:
@@ -822,17 +827,17 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("CLIP comparison uses language queries only")
     if args.backend in resampler_backends and args.resampler_queries != 128:
         raise ValueError("F3/CLIP training requires 128 language queries")
-    if fused and args.mode != "autoregressive":
-        raise ValueError("Fused CLIP backends require autoregressive language training")
     if fused and args.init_checkpoint:
         raise ValueError("Fused CLIP backends require a fresh adapter; use --f3-checkpoint for adapted F3")
     if (args.epochs <= 0 or args.gradient_accumulation_steps <= 0
             or args.micro_batch_size <= 0 or args.log_every <= 0 or args.pool_size <= 0):
         raise ValueError("epochs, gradient accumulation, micro-batch size, log interval, and pool size must be positive")
-    if args.mode == "diffusion" and args.backend != "f3":
-        raise ValueError("The diffusion comparison uses the F3 encoder")
-    if args.mode == "diffusion" and args.micro_batch_size != 1:
-        raise ValueError("Diffusion mode requires --micro-batch-size 1")
+    if args.mode == "diffusion" and args.backend not in ("f3", "f3-clip"):
+        raise ValueError("The diffusion comparison uses the F3 or F3-CLIP encoder")
+    if args.mode == "diffusion" and args.micro_batch_size <= 0:
+        raise ValueError("Diffusion mode requires a positive micro-batch size")
+    if not math.isfinite(args.diffusion_eps) or not 0 < args.diffusion_eps < 1:
+        raise ValueError("diffusion eps must be finite and in (0, 1)")
     if not math.isfinite(args.grounding_loss_weight) or args.grounding_loss_weight < 0:
         raise ValueError("grounding loss weight must be finite and non-negative")
     if not math.isfinite(args.grounding_margin) or args.grounding_margin < 0:
@@ -869,10 +874,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         raise ValueError("Sensor centering and aspect-ratio scaling are mutually exclusive")
     if args.resize_spatial_embeddings and (args.backend != "f3" or not args.init_checkpoint):
         raise ValueError("Spatial embedding resizing requires an initial F3 checkpoint")
-    if args.event_class_loss_weight and (
-        args.adapter_variant not in ("grounded", "resampler") or args.mode != "autoregressive"
-    ):
-        raise ValueError("Event class loss requires a grounded or resampler adapter in autoregressive mode")
+    if args.event_class_loss_weight and args.adapter_variant not in ("grounded", "resampler"):
+        raise ValueError("Event class loss requires a grounded or resampler adapter")
     if args.finetune_f3 and (args.backend != "f3" or args.mode != "autoregressive"):
         raise ValueError("F3 fine-tuning requires the F3 backend and autoregressive mode")
     if args.freeze_f3_epochs < 0:
@@ -1207,6 +1210,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "epochs": args.epochs,
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "micro_batch_size": args.micro_batch_size,
+        "diffusion_eps": args.diffusion_eps,
+        "diffusion_loss_normalization": "eligible_answer_tokens" if args.mode == "diffusion" else None,
         "data_workers": args.data_workers,
         "precompute_clip_cache": args.precompute_clip_cache,
         "learning_rate": args.learning_rate,
@@ -1290,6 +1295,7 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         batch, feature_cache, language_model, adapter, args.mode,
                         args.grounding_loss_weight, args.grounding_margin,
                         args.event_class_loss_weight, event_class_indices,
+                        args.diffusion_eps,
                     )
                     (loss * (len(batch) / len(group))).backward()
                     train_losses.extend([float(loss.detach().item())] * len(batch))
@@ -1349,7 +1355,13 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         group = validation_examples[start:start + validation_group_size]
                         batch = group[rank::world_size]
                         if batch:
-                            loss = _batch_loss(batch, validation_cache, language_model, adapter, args.mode)
+                            loss_args = (
+                                {"diffusion_eps": args.diffusion_eps} if args.mode == "diffusion" else {}
+                            )
+                            loss = _batch_loss(
+                                batch, validation_cache, language_model, adapter, args.mode,
+                                **loss_args,
+                            )
                             validation_losses.extend([float(loss.item())] * len(batch))
                         completed = start + len(group)
                         step = start // validation_group_size + 1

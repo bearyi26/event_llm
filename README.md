@@ -668,8 +668,27 @@ to 2 for autoregressive F3 and 1 otherwise. Increase it if memory and
 throughput measurements allow. With the default
 global accumulation of 8 on two GPUs, the largest effective micro-batch per
 GPU is 4. Larger batches can run out of memory depending on answer lengths.
-Diffusion mode currently requires a micro-batch size of 1 because its attention
-does not support padding correctly.
+Diffusion mode supports parallel micro-batches with one Nemotron forward per
+micro-batch. Each example uses independent diffusion masking and per-answer
+losses are averaged across the batch. Invalid visual tokens are removed, and
+variable-length sequences are right-padded. A local SDPA attention backend
+supplies a non-causal key-padding mask that NVIDIA's diffusion attention otherwise
+discards; padding cannot influence valid tokens. The original attention backend
+is restored after the forward, leaving autoregressive and cached diffusion
+inference unchanged. No NVIDIA source files or model weights are modified.
+`scripts/train_f3_clip_diffusion.sh` uses micro-batch size 2. Larger values are
+supported, but GPU memory depends on the longest sequence in the padded batch;
+increase only after measuring memory use. Gradient accumulation remains available
+for larger optimizer batches. Autoregressive and diffusion answer objectives
+remain separate.
+
+Fresh F3 and CLIP features and their window masks stay on the extractor's device
+through adapter consumption, avoiding a GPU-to-CPU-to-GPU round trip. Disk cache
+payloads remain on CPU for portability. Cache hits are uploaded once on the
+consumer thread (CLIP prefetch workers still read CPU tensors); cache misses
+retain their live GPU tensors even when a CPU copy is written to disk. Disabling
+feature caching avoids that serialization copy. Features are not retained in an
+unbounded GPU cache across the dataset.
 
 Rank 0 prints training and validation progress on the first step, every
 `--log-every` optimizer updates or validation micro-batches, and at phase end,
@@ -765,12 +784,47 @@ is **not** EventGPT's event-fine-tuned encoder. The voxel baseline forms
 five time bins per 20 ms window with separate polarity channels, then jointly
 trains a small CNN and adapter. The frozen language model is shared.
 
-For the secondary experiment, train a separate F3 adapter with
-`--mode diffusion --output-dir runs/f3_nemotron_diffusion` and the same budget
-as the autoregressive run. Evaluation detects the mode from the checkpoint;
-`--diffusion-block-size` and `--diffusion-steps` control iterative masked-token
-decoding. This implementation recomputes the full bidirectional context each
-step; speed and quality must be measured, not assumed.
+For the secondary experiment, train a separate F3 or F3+CLIP adapter with
+`--mode diffusion` and the same budget as the corresponding autoregressive run.
+Training uses NVIDIA-style uniform diffusion masking with mask probabilities
+sampled from `[eps, 1]`, `eps=1e-3`, and inverse-\(p_{\text{mask}}\) weighted
+masked-token cross-entropy. The diffusion run uses the diffusion objective only;
+each weighted loss sum is divided by the number of eligible answer tokens
+(including EOS), then averaged over examples. This per-answer objective is
+explicitly different from NVIDIA's external masked-token-count normalization.
+No token is forced to be masked; zero-mask samples contribute a differentiable
+zero language loss.
+Event-class supervision and micro-batches are supported. Grounding ranking loss
+and autoregressive answer loss remain excluded from the diffusion path.
+
+Evaluation detects the mode from the checkpoint. Default diffusion decoding uses
+32-token blocks and confidence threshold 0.9; the first token of each block is
+seeded by an autoregressive causal pass. Remaining tokens are denoised adaptively
+by committing all tokens above the threshold and at least the highest-confidence
+token per step. Causal prefix KV is cached; bidirectional denoising processes only
+the active block without modifying that cache. Completed blocks are cached
+causally before starting another block. NFE counts every actual encoder call,
+including initial prefill and intermediate cache updates.
+An explicit `--diffusion-steps` budget forces all unresolved tokens to decode on
+its final step; mask tokens never enter the returned answer. Positive temperature
+scales Gumbel sampling noise. Use `--diffusion-block-size`,
+`--diffusion-steps`, and `--diffusion-confidence-threshold` to override.
+
+Diffusion sampling preallocates the output and position buffers and uses
+fixed-size per-block head and selection tensors, without boolean indexing or
+`nonzero()` inside denoising. One sampler-side scalar host decision per pass
+preserves adaptive stopping and early EOS; the complete loop is therefore not
+CUDA-graph-capturable. Backbone internals can still perform additional scalar reads.
+Greedy confidence retains softmax-plus-max: a bounded shared-GPU benchmark on an
+RTX 5090 with 32-by-131072 float32 logits measured about 0.039 ms, versus 0.051 ms
+for max-plus-logsumexp. These are kernel measurements, not an end-to-end speedup
+claim; evaluating already-resolved positions in the fixed-size head can add work
+late in a block.
+
+Diffusion grounding validation uses the checkpoint's `diffusion_eps` and shares
+the same timestep and token mask across matched, swapped, zero, temporal, and
+branch ablations for each example. It averages four independent paired draws
+by default (`--diffusion-noise-draws` in `event_llm.validate_grounding`).
 
 ## Evaluate
 
