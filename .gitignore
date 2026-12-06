@@ -7,7 +7,11 @@ __pycache__/
 datasets/
 checkpoints/
 cache/
-runs/
+runs/*
+!runs/f3_clip_instruction_cls03_cosine
+!runs/clip_instruction_cls03_cosine
+!runs/event_clip_t20_instruction_cls03_cosine
+outputs/
 *.safetensors
 *.pth
 *.pt

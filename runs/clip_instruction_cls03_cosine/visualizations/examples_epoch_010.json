@@ -1,0 +1,20 @@
+[
+  {
+    "event_data": "zurich_city_03_a/000500.npy",
+    "question": "What is happening in this scene?",
+    "reference": "The scene shows a quiet street at night with no visible activity. The streetlight is on, casting light on the sidewalk and the surrounding area.",
+    "prediction": "The scene depicts a quiet street at night with a building on the left side and a fence running along the right side. There is a sidewalk adjacent to the fence, and a streetlight is visible on the left side of the scene."
+  },
+  {
+    "event_data": "n02277742/n02277742_4256.npy",
+    "question": "What is the main subject of this scene?",
+    "reference": "The main subject of this scene is a butterfly perched on a flower.",
+    "prediction": "The main subject of this scene is a bird perched on a branch."
+  },
+  {
+    "event_data": "n03617480/n03617480_5346.npy",
+    "question": "What is the woman in the scene wearing, and how is it arranged?",
+    "reference": "The woman in the scene is wearing a traditional garment with a wide sleeve design. The garment is arranged with a layered appearance, featuring a broad band around the waist and a structured shoulder area.",
+    "prediction": "The woman is wearing a full-body suit with a hood and a belt around her waist. The suit is arranged to cover her entire body, including her arms and legs."
+  }
+]
