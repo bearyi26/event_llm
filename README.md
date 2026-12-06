@@ -268,6 +268,12 @@ memory; compare examples per second rather than GPU power.
 
 Use `--backend f3` or `--backend clip` with separate output directories for
 the standalone comparisons. No semantic-adaptation checkpoint is required.
+Run `bash scripts/train_f3.sh` for the F3-only baseline, which writes to
+`runs/f3_instruction_cls03_cosine` and refuses to overwrite an existing run. It
+is the F3+CLIP launcher with the CLIP branch removed: the same F3 CNN,
+resampler, CLS query, objective, data, and schedule. It has 300 instead of 349
+input tokens per window and about 9.61M trainable parameters (1,000 classes)
+instead of 10.03M.
 Run `bash scripts/train_clip.sh` for the CLIP-only baseline, which writes to
 `runs/clip_instruction_cls03_cosine` and refuses to overwrite an existing run.
 It matches the fusion launcher's data, batch size, epoch count, LR schedule,
@@ -344,7 +350,7 @@ existing run. `validate_grounding` reports `swapped_event`, `swapped_clip`,
 and `swapped_both` ablations for these checkpoints.
 
 To start any two-GPU launcher automatically once GPUs 0 and 1 are idle, run
-`bash scripts/wait_gpu_train.sh event_clip` (or `clip` / `f3_clip`). It uses
+`bash scripts/wait_gpu_train.sh event_clip` (or `clip` / `f3` / `f3_clip`). It uses
 the same checks as `wait_train_clip.sh`; `GPU_FREE_THRESHOLD_MIB` (default 512)
 and `GPU_POLL_SECONDS` (default 60) override the idle threshold and interval.
 

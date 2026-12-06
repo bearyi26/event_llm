@@ -59,6 +59,7 @@ def test_two_stage_script_runs_in_order_and_stops_safely(tmp_path, failure):
     [
         ("train_f3_clip.sh", "f3-clip", "runs/f3_clip_instruction_cls03_cosine"),
         ("train_event_clip.sh", "event-clip", "runs/event_clip_t20_instruction_cls03_cosine"),
+        ("train_f3.sh", "f3", "runs/f3_instruction_cls03_cosine"),
     ],
 )
 def test_fusion_scripts_run_one_stage_and_refuse_existing_output(
@@ -91,7 +92,10 @@ def test_fusion_scripts_run_one_stage_and_refuse_existing_output(
     assert args.command == "train" and args.backend == backend
     assert not args.finetune_f3 and not args.init_checkpoint
     assert args.event_class_loss_weight == 0.3 and args.resampler_cls_token
-    assert args.grounding_loss_weight == 0 and args.precompute_clip_cache
+    assert args.grounding_loss_weight == 0 and args.distributed
+    assert args.precompute_clip_cache == (backend != "f3")
+    assert (args.train_limit, args.validation_limit, args.epochs) == (84652, 1000, 20)
+    assert (args.micro_batch_size, args.gradient_accumulation_steps) == (4, 32)
     assert args.lr_schedule == "cosine"
     assert args.warmup_ratio == 0.05 and args.min_lr_ratio == 0.1
     assert args.output_dir == output
@@ -138,6 +142,7 @@ WAITERS = [
     ("wait_train_clip.sh", [], "train_clip.sh"),
     ("wait_gpu_train.sh", ["event_clip"], "train_event_clip.sh"),
     ("wait_gpu_train.sh", ["f3_clip"], "train_f3_clip.sh"),
+    ("wait_gpu_train.sh", ["f3"], "train_f3.sh"),
 ]
 
 

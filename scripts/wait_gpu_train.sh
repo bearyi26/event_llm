@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Wait until GPUs 0 and 1 are idle, then start a two-GPU training launcher.
-# Usage: bash scripts/wait_gpu_train.sh <clip|f3_clip|event_clip>
+# Usage: bash scripts/wait_gpu_train.sh <clip|f3|f3_clip|event_clip>
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 case "${1:-}" in
-  clip | f3_clip | event_clip) launcher="scripts/train_$1.sh" ;;
+  clip | f3 | f3_clip | event_clip) launcher="scripts/train_$1.sh" ;;
   *)
-    printf 'Usage: %s <clip|f3_clip|event_clip>\n' "$0" >&2
+    printf 'Usage: %s <clip|f3|f3_clip|event_clip>\n' "$0" >&2
     exit 2
     ;;
 esac
