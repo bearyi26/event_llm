@@ -44,9 +44,22 @@ def run_evaluation(args: Any) -> None:
         actual_test_hash = hashlib.sha256(test_file.read_bytes()).hexdigest()
         if actual_test_hash != config["test_sha256"]:
             raise ValueError("The test file differs from the fixed test set used for training")
-    mode = config.get("mode", "autoregressive")
-    if mode not in {"autoregressive", "diffusion"}:
-        raise ValueError(f"Unknown checkpoint mode: {mode!r}")
+    checkpoint_mode = config.get("mode", "autoregressive")
+    if checkpoint_mode not in {"autoregressive", "diffusion", "joint"}:
+        raise ValueError(f"Unknown checkpoint mode: {checkpoint_mode!r}")
+    generation_mode = getattr(args, "generation_mode", None)
+    if generation_mode is not None and generation_mode not in {"autoregressive", "diffusion"}:
+        raise ValueError(f"Unknown generation mode: {generation_mode!r}")
+    mode = generation_mode or (
+        "diffusion" if checkpoint_mode == "joint" else checkpoint_mode
+    )
+    training_block_size = config.get("diffusion_training_block_size")
+    block_size = (
+        args.diffusion_block_size if args.diffusion_block_size is not None
+        else training_block_size if training_block_size is not None else 32
+    )
+    seeding = getattr(args, "diffusion_seeding", "auto")
+    ar_seed = seeding == "ar" or (seeding == "auto" and training_block_size is None)
     examples = read_reviewed_examples(test_file, expected_count=args.test_count)
     data_root = Path(args.data_root)
     for example in examples:
@@ -114,9 +127,10 @@ def run_evaluation(args: Any) -> None:
                 answer, generated_tokens, nfe = language_model.generate_diffusion(
                     adapter, features, window_mask, example.question,
                     max_new_tokens=args.max_new_tokens,
-                    block_size=args.diffusion_block_size,
+                    block_size=block_size,
                     steps=args.diffusion_steps,
                     threshold=getattr(args, "diffusion_confidence_threshold", 0.9),
+                    ar_seed=ar_seed,
                 )
             else:
                 answer, generated_tokens, nfe = language_model.generate(
@@ -158,8 +172,9 @@ def run_evaluation(args: Any) -> None:
         "backend": config.get("backend", "f3"),
         "mode": mode,
         "max_new_tokens": args.max_new_tokens,
-        "diffusion_block_size": args.diffusion_block_size if mode == "diffusion" else None,
+        "diffusion_block_size": block_size if mode == "diffusion" else None,
         "diffusion_steps": args.diffusion_steps if mode == "diffusion" else None,
+        "diffusion_seeding": ("ar" if ar_seed else "none") if mode == "diffusion" else None,
         "diffusion_confidence_threshold": (
             getattr(args, "diffusion_confidence_threshold", 0.9) if mode == "diffusion" else None
         ),

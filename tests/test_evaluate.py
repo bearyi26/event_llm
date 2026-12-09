@@ -103,3 +103,135 @@ def test_scoring_logs_each_result_and_retains_partial_results(
         assert json.loads((output / "metrics.json").read_text())["mean_llm_score"] == 3.0
         predictions = [json.loads(line) for line in (output / "predictions.jsonl").read_text().splitlines()]
         assert [row["llm_score"] for row in predictions] == [2, 4]
+
+
+@pytest.mark.parametrize(
+    "training_block_size,seeding,expected_block,expected_seed",
+    [(None, "auto", 32, True), (8, "auto", 8, False),
+     (8, "ar", 8, True), (None, "none", 32, False)],
+)
+def test_diffusion_decoding_defaults_and_seed_override(
+    tmp_path, monkeypatch, training_block_size, seeding, expected_block, expected_seed,
+):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    config = {
+        "mode": "diffusion", "diffusion_training_block_size": training_block_size,
+        "feature_dim": 1, "lm_hidden_size": 1, "max_windows": 1, "pool_size": 1,
+        "adapter_hidden_size": 1, "attention_heads": 1, "transformer_layers": 1,
+    }
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    torch.save(torch.nn.Linear(1, 1).state_dict(), checkpoint / "adapter.pt")
+    test_file = tmp_path / "test.jsonl"
+    test_file.touch()
+    event_file = tmp_path / "event.npy"
+    event_file.touch()
+    calls = []
+
+    class Cache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, example):
+            return torch.ones(1), torch.ones(1, dtype=torch.bool)
+
+    class LanguageModel:
+        hidden_size = 1
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def generate_diffusion(self, *args, **kwargs):
+            calls.append(kwargs)
+            return "answer", 1, 1
+
+    monkeypatch.setattr(evaluate, "read_reviewed_examples", lambda *args, **kwargs: [
+        Example("one", "event.npy", "question", "answer", "object_recognition")
+    ])
+    monkeypatch.setattr(evaluate, "resolve_event_path", lambda *args: event_file)
+    monkeypatch.setattr(evaluate, "build_extractor", lambda *args: object())
+    monkeypatch.setattr(evaluate, "FeatureCache", Cache)
+    monkeypatch.setattr(evaluate, "NemotronLanguageModel", LanguageModel)
+    monkeypatch.setattr(evaluate, "build_adapter", lambda config: torch.nn.Linear(1, 1))
+    output = tmp_path / "evaluation"
+    args = _build_parser().parse_args([
+        "evaluate", "--test-jsonl", str(test_file), "--test-count", "1",
+        "--checkpoint", str(checkpoint), "--output-dir", str(output), "--device", "cpu",
+        "--diffusion-seeding", seeding,
+    ])
+    evaluate.run_evaluation(args)
+    assert calls[0]["block_size"] == expected_block
+    assert calls[0]["ar_seed"] is expected_seed
+    metrics = json.loads((output / "metrics.json").read_text())
+    assert metrics["diffusion_seeding"] == ("ar" if expected_seed else "none")
+
+
+@pytest.mark.parametrize(
+    "checkpoint_mode,generation_mode,expected_mode",
+    [
+        (None, None, "autoregressive"),
+        ("joint", None, "diffusion"),
+        ("joint", "autoregressive", "autoregressive"),
+        ("autoregressive", "diffusion", "diffusion"),
+        ("diffusion", "autoregressive", "autoregressive"),
+    ],
+)
+def test_generation_mode_defaults_and_override(
+    tmp_path, monkeypatch, checkpoint_mode, generation_mode, expected_mode,
+):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    config = {
+        "feature_dim": 1, "lm_hidden_size": 1, "max_windows": 1, "pool_size": 1,
+        "adapter_hidden_size": 1, "attention_heads": 1, "transformer_layers": 1,
+    }
+    if checkpoint_mode is not None:
+        config["mode"] = checkpoint_mode
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    torch.save(torch.nn.Linear(1, 1).state_dict(), checkpoint / "adapter.pt")
+    test_file = tmp_path / "test.jsonl"
+    test_file.touch()
+    event_file = tmp_path / "event.npy"
+    event_file.touch()
+    calls = []
+
+    class Cache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, example):
+            return torch.ones(1), torch.ones(1, dtype=torch.bool)
+
+    class LanguageModel:
+        hidden_size = 1
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def generate(self, *args, **kwargs):
+            calls.append("autoregressive")
+            return "answer", 1, 1
+
+        def generate_diffusion(self, *args, **kwargs):
+            calls.append("diffusion")
+            return "answer", 1, 1
+
+    monkeypatch.setattr(evaluate, "read_reviewed_examples", lambda *args, **kwargs: [
+        Example("one", "event.npy", "question", "answer", "object_recognition")
+    ])
+    monkeypatch.setattr(evaluate, "resolve_event_path", lambda *args: event_file)
+    monkeypatch.setattr(evaluate, "build_extractor", lambda *args: object())
+    monkeypatch.setattr(evaluate, "FeatureCache", Cache)
+    monkeypatch.setattr(evaluate, "NemotronLanguageModel", LanguageModel)
+    monkeypatch.setattr(evaluate, "build_adapter", lambda config: torch.nn.Linear(1, 1))
+    output = tmp_path / "evaluation"
+    args = _build_parser().parse_args([
+        "evaluate", "--test-jsonl", str(test_file), "--test-count", "1",
+        "--checkpoint", str(checkpoint), "--output-dir", str(output), "--device", "cpu",
+    ])
+    args.generation_mode = generation_mode
+
+    evaluate.run_evaluation(args)
+
+    assert calls == [expected_mode]
+    assert json.loads((output / "metrics.json").read_text())["mode"] == expected_mode

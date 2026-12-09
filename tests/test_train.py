@@ -44,6 +44,82 @@ class LanguageModel:
         return adapter(features).square().mean()
 
 
+class JointTestAdapter(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(1, 1)
+
+    def forward(self, features, mask):
+        return self.linear(features), mask
+
+
+class JointTestLanguageModel:
+    hidden_size = 1
+    device = torch.device("cpu")
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def batch_loss(self, adapter, features, masks, questions, answers, event_encoding):
+        return event_encoding[0].square().mean()
+
+    def batch_diffusion_loss(self, adapter, features, masks, questions, answers,
+                             event_encoding, eps, block_size):
+        assert block_size == 32
+        return 2 * event_encoding[0].square().mean()
+
+
+class GlobalTestLanguageModel(JointTestLanguageModel):
+    def _answer_ids(self, answer):
+        return torch.zeros(1, int(answer), dtype=torch.long)
+
+    def batch_diffusion_loss_stats(self, adapter, features, masks, questions, answers,
+                                   event_encoding=None, eps=1e-3, block_size=None):
+        if event_encoding is None:
+            event_encoding = adapter(features, masks)
+        counts = torch.tensor([int(answer) for answer in answers])
+        return 2 * event_encoding[0].reshape(-1) * counts, counts
+
+
+def _configure_global_fakes(set_attribute):
+    _configure_fakes(set_attribute)
+    examples = [
+        Example(str(i), f"{i}.npy", "question", str(length))
+        for i, length in enumerate([32, 4, 10, 5, 7, 8, 2, 1])
+    ]
+    set_attribute(train, "load_eventgpt_examples", lambda path: examples)
+    set_attribute(train, "select_train_validation_examples", lambda *args, **kwargs: (examples[:5], examples[5:], 0))
+    set_attribute(train, "build_adapter", lambda config: JointTestAdapter())
+    set_attribute(train, "NemotronLanguageModel", GlobalTestLanguageModel)
+
+
+@pytest.mark.parametrize("micro_batch_size", [1, 2])
+def test_global_diffusion_loss_uses_full_optimizer_batch_token_denominator(micro_batch_size):
+    class Adapter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, features, mask):
+            return features * self.scale, mask
+
+    examples = [Example("0", "0.npy", "q", "32"), Example("1", "1.npy", "q", "4")]
+    adapter, lm = Adapter(), GlobalTestLanguageModel()
+    sums, counts = 0.0, 0.0
+    for start in range(0, len(examples), micro_batch_size):
+        batch = examples[start:start + micro_batch_size]
+        components = {}
+        loss = train._batch_loss(
+            batch, Cache(), lm, adapter, "diffusion", global_diffusion=True,
+            diffusion_group_tokens=36, diffusion_group_examples=2, components=components,
+        )
+        (loss * len(batch) / 2).backward()
+        sums += components["diffusion_sum"].item()
+        counts += components["diffusion_count"].item()
+    assert sums / counts == pytest.approx(80 / 36)
+    assert adapter.scale.grad.item() == pytest.approx(80 / 36)
+
+
 def test_batch_loss_requests_features_together_when_supported():
     class BatchedCache(Cache):
         def get_many(self, examples):
@@ -79,6 +155,73 @@ def test_batched_diffusion_loss_uses_one_language_model_batch():
     assert torch.isfinite(loss)
 
 
+def test_joint_loss_shares_encoding_and_combines_gradients():
+    class Adapter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(2.0))
+            self.calls = 0
+
+        def forward(self, features, mask):
+            self.calls += 1
+            return features * self.scale, mask
+
+    class Model:
+        device = torch.device("cpu")
+
+        def batch_loss(self, adapter, features, masks, questions, answers, event_encoding):
+            self.encoding = event_encoding
+            return event_encoding[0].mean()
+
+        def batch_diffusion_loss(self, adapter, features, masks, questions, answers,
+                                 event_encoding, eps, block_size):
+            assert event_encoding is self.encoding
+            assert (eps, block_size) == (0.02, 32)
+            return event_encoding[0].square().mean()
+
+    adapter, model = Adapter(), Model()
+    examples = [Example(str(i), f"{i}.npy", "q", "a") for i in range(2)]
+    components = {}
+    loss = train._batch_loss(
+        examples, Cache(), model, adapter, "joint",
+        diffusion_eps=0.02, diffusion_training_block_size=32,
+        joint_diffusion_weight=0.3, components=components,
+    )
+    assert adapter.calls == 1
+    assert components["ar"].item() == pytest.approx(3.0)
+    assert components["diffusion"].item() == pytest.approx(10.0)
+    assert loss.item() == pytest.approx(6.0)
+    loss.backward()
+    assert adapter.scale.grad.item() == pytest.approx(4.5)
+
+
+def test_joint_training_warmup_and_metrics(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+
+    monkeypatch.setattr(train, "build_adapter", lambda config: JointTestAdapter())
+    monkeypatch.setattr(train, "NemotronLanguageModel", JointTestLanguageModel)
+    args = _args(tmp_path, "joint")
+    args.mode, args.epochs, args.joint_ar_warmup_epochs = "joint", 2, 1
+    args.save_every_epoch = True
+    train.run_training(args)
+
+    output = tmp_path / "joint"
+    records = [json.loads(line) for line in (output / "train_metrics.jsonl").read_text().splitlines()]
+    assert records[0]["joint_ar_warmup"] and records[0]["train_diffusion_loss"] is None
+    assert not records[1]["joint_ar_warmup"]
+    for row in records:
+        assert row["validation_diffusion_loss"] == pytest.approx(2 * row["validation_ar_loss"])
+        assert row["validation_loss"] == pytest.approx(1.6 * row["validation_ar_loss"])
+    assert records[1]["train_diffusion_loss"] == pytest.approx(2 * records[1]["train_ar_loss"])
+    config = json.loads((output / "config.json").read_text())
+    assert config["mode"] == "joint" and config["diffusion_training_block_size"] == 32
+    assert config["joint_diffusion_weight"] == 0.3 and not config["joint_ar_warmup"]
+    warmup = json.loads((output / "checkpoints" / "epoch_001" / "config.json").read_text())
+    assert warmup["joint_ar_warmup"]
+
+
 def test_diffusion_validation_receives_configured_eps(tmp_path, monkeypatch):
     (tmp_path / "annotations.json").write_text("[]")
     (tmp_path / "test.jsonl").write_text("test")
@@ -96,6 +239,27 @@ def test_diffusion_validation_receives_configured_eps(tmp_path, monkeypatch):
     assert any(training for training, _ in calls)
     assert any(not training for training, _ in calls)
     assert all(eps == 0.02 for _, eps in calls)
+
+
+def test_block_diffusion_training_and_validation_use_checkpoint_objective(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    calls = []
+
+    def batch_diffusion_loss(self, adapter, features, mask, questions, answers, eps, block_size):
+        calls.append((adapter.training, block_size))
+        return self.batch_loss(adapter, features, mask, questions, answers)
+
+    monkeypatch.setattr(LanguageModel, "batch_diffusion_loss", batch_diffusion_loss, raising=False)
+    args = _args(tmp_path, "block_diffusion")
+    args.mode, args.epochs, args.diffusion_training_block_size = "diffusion", 1, 8
+    train.run_training(args)
+    assert {training for training, _ in calls} == {True, False}
+    assert all(size == 8 for _, size in calls)
+    config = json.loads((tmp_path / "block_diffusion" / "config.json").read_text())
+    assert config["diffusion_training_block_size"] == 8
+    assert config["diffusion_loss_normalization"] == "eligible_block_tokens"
 
 
 def test_cosine_schedule_updates_per_optimizer_step_and_logs_actual_rate(tmp_path, monkeypatch):
@@ -328,6 +492,7 @@ def _args(tmp_path: Path, output: str):
         "--output-dir", str(tmp_path / output), "--device", "cpu",
         "--gradient-accumulation-steps", "4", "--micro-batch-size", "2", "--log-every", "1",
         "--grounding-loss-weight", "0", "--event-class-loss-weight", "0",
+        "--diffusion-loss-normalization", "legacy_per_example",
     ])
 
 
@@ -351,6 +516,14 @@ def _distributed_worker(rank: int, root: str, schedule: str = "constant") -> Non
     try:
         _configure_fakes(setattr)
         args = _args(root_path, "distributed")
+        if schedule == "joint":
+            train.build_adapter = lambda config: JointTestAdapter()
+            train.NemotronLanguageModel = JointTestLanguageModel
+            args.mode = "joint"
+        if schedule == "global":
+            _configure_global_fakes(setattr)
+            args.mode = "joint"
+            args.diffusion_loss_normalization = "global_answer_tokens"
         if schedule == "cosine":
             args.epochs, args.lr_schedule, args.warmup_ratio = 2, schedule, 0.5
             rates = []
@@ -378,6 +551,71 @@ def test_cosine_schedule_uses_identical_updates_on_distributed_ranks(tmp_path):
     for rank in range(2):
         rates = json.loads((tmp_path / f"rates-{rank}.json").read_text())
         assert rates == pytest.approx(expected)
+
+
+def test_joint_distributed_matches_single_process_with_uneven_batches(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_fakes(monkeypatch.setattr)
+    monkeypatch.setattr(train, "build_adapter", lambda config: JointTestAdapter())
+    monkeypatch.setattr(train, "NemotronLanguageModel", JointTestLanguageModel)
+    args = _args(tmp_path, "single")
+    args.mode = "joint"
+    train.run_training(args)
+    torch.multiprocessing.start_processes(
+        _distributed_worker, args=(str(tmp_path), "joint"), nprocs=2, start_method="spawn",
+    )
+    single = torch.load(tmp_path / "single" / "adapter.pt", weights_only=True)
+    distributed = torch.load(tmp_path / "distributed" / "adapter.pt", weights_only=True)
+    for key in single:
+        torch.testing.assert_close(single[key], distributed[key], atol=1e-6, rtol=1e-6)
+    for path in ("single", "distributed"):
+        row = json.loads((tmp_path / path / "train_metrics.jsonl").read_text())
+        assert row["train_loss"] == pytest.approx(1.6 * row["train_ar_loss"])
+
+
+def test_global_diffusion_distributed_matches_uneven_microbatches(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_global_fakes(monkeypatch.setattr)
+    args = _args(tmp_path, "single")
+    args.mode = "joint"
+    args.diffusion_loss_normalization = "global_answer_tokens"
+    train.run_training(args)
+    torch.multiprocessing.start_processes(
+        _distributed_worker, args=(str(tmp_path), "global"), nprocs=2, start_method="spawn",
+    )
+    single = torch.load(tmp_path / "single" / "adapter.pt", weights_only=True)
+    distributed = torch.load(tmp_path / "distributed" / "adapter.pt", weights_only=True)
+    for key in single:
+        torch.testing.assert_close(single[key], distributed[key], atol=1e-6, rtol=1e-6)
+    a = json.loads((tmp_path / "single" / "train_metrics.jsonl").read_text())
+    b = json.loads((tmp_path / "distributed" / "train_metrics.jsonl").read_text())
+    for key in ("train_diffusion_loss", "validation_diffusion_loss", "validation_loss"):
+        assert a[key] == pytest.approx(b[key], rel=1e-6)
+
+
+def test_global_diffusion_validation_uses_all_answer_tokens(tmp_path, monkeypatch):
+    (tmp_path / "annotations.json").write_text("[]")
+    (tmp_path / "test.jsonl").write_text("test")
+    _configure_global_fakes(monkeypatch.setattr)
+    args = _args(tmp_path, "diffusion_global")
+    args.mode = "diffusion"
+    args.diffusion_loss_normalization = "global_answer_tokens"
+    train.run_training(args)
+    output = tmp_path / "diffusion_global"
+    state = torch.load(output / "adapter.pt", weights_only=True)
+    weight, bias = state["linear.weight"].item(), state["linear.bias"].item()
+    expected = 2 * (weight * (6 * 8 + 7 * 2 + 8) / 11 + bias)
+    record = json.loads((output / "train_metrics.jsonl").read_text())
+    assert record["validation_loss"] == pytest.approx(expected)
+    progress = [json.loads(line) for line in (output / "progress.jsonl").read_text().splitlines()]
+    assert progress[-1]["mean_loss"] == pytest.approx(record["validation_loss"])
+    assert [row for row in progress if row["phase"] == "train"][-1]["mean_loss"] == pytest.approx(
+        record["train_loss"]
+    )
+    config = json.loads((output / "config.json").read_text())
+    assert config["diffusion_loss_normalization"] == "global_answer_tokens"
 
 
 def test_training_logs_batched_and_uneven_progress(tmp_path: Path, monkeypatch) -> None:
@@ -1232,7 +1470,7 @@ def test_resampler_class_loss_trains_shared_features_and_skips_unlabeled() -> No
 
 
 @pytest.mark.parametrize("backend", ["clip", "f3-clip"])
-@pytest.mark.parametrize("mode", ["autoregressive", "diffusion"])
+@pytest.mark.parametrize("mode", ["autoregressive", "diffusion", "joint"])
 def test_clip_batch_loss_combines_language_and_classification(backend, mode):
     from event_llm.models import ResamplerEventAdapter
 
@@ -1256,7 +1494,7 @@ def test_clip_batch_loss_combines_language_and_classification(backend, mode):
             return event_encoding[0].square().mean()
 
         def batch_diffusion_loss(self, adapter, features, masks, questions, answers,
-                                 event_encoding=None, eps=1e-3):
+                                 event_encoding=None, eps=1e-3, block_size=None):
             return self.batch_loss(adapter, features, masks, questions, answers, event_encoding)
 
     adapter = ResamplerEventAdapter(
@@ -1275,7 +1513,7 @@ def test_clip_batch_loss_combines_language_and_classification(backend, mode):
     embeddings, _, logits = adapter.forward_with_classification(batched_features, batched_masks)
     assert embeddings.shape == (2, 128, 12) and logits.shape == (2, 1000)
     class_weight = 0.3 if mode == "diffusion" else 0.2
-    expected = embeddings.square().mean() + class_weight * torch.nn.functional.cross_entropy(
+    expected = (1.3 if mode == "joint" else 1.0) * embeddings.square().mean() + class_weight * torch.nn.functional.cross_entropy(
         logits[:1], torch.tensor([0]), reduction="sum",
     ) / 2
     loss = train._batch_loss(

@@ -129,10 +129,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Reconstruct validation from this fixed snapshot while training from --data-root",
     )
     train.add_argument("--epochs", type=int, default=1)
-    train.add_argument("--mode", choices=("autoregressive", "diffusion"), default="autoregressive")
+    train.add_argument("--mode", choices=("autoregressive", "diffusion", "joint"), default="autoregressive")
+    train.add_argument(
+        "--joint-diffusion-weight", type=float, default=0.3,
+        help="Diffusion loss coefficient in joint mode",
+    )
+    train.add_argument(
+        "--joint-ar-warmup-epochs", type=int, default=0,
+        help="AR-only adapter training epochs before joint training",
+    )
     train.add_argument(
         "--diffusion-eps", type=float, default=1e-3,
         help="Minimum and lower-range endpoint for uniform diffusion masking probability",
+    )
+    train.add_argument(
+        "--diffusion-training-block-size", type=int, default=None,
+        help="Opt into causal-prefix, bidirectional-block diffusion training with this block size",
+    )
+    train.add_argument(
+        "--diffusion-loss-normalization", choices=("global_answer_tokens", "legacy_per_example"),
+        default="global_answer_tokens",
+        help="Globally average over full answer tokens, or retain legacy per-example normalization",
     )
     train.add_argument(
         "--backend", choices=("f3", "f3-clip", "clip", "event-clip", "voxel"), default="f3",
@@ -345,12 +362,23 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--output-dir", default="runs/f3_nemotron/evaluation")
     evaluate.add_argument("--device", default=None)
     evaluate.add_argument("--max-new-tokens", type=int, default=128)
-    evaluate.add_argument("--diffusion-block-size", type=int, default=32)
+    evaluate.add_argument(
+        "--generation-mode", choices=("autoregressive", "diffusion"), default=None,
+        help="Override the checkpoint's decoding mode; joint checkpoints default to diffusion",
+    )
+    evaluate.add_argument(
+        "--diffusion-block-size", type=int, default=None,
+        help="Decoding block size (default: checkpoint training block size, otherwise 32)",
+    )
     evaluate.add_argument(
         "--diffusion-steps", type=int, default=None,
         help="Maximum denoising iterations per block; final iteration resolves all masks (default: block size)",
     )
     evaluate.add_argument("--diffusion-confidence-threshold", type=float, default=0.9)
+    evaluate.add_argument(
+        "--diffusion-seeding", choices=("auto", "ar", "none"), default="auto",
+        help="First-token seeding: auto uses none for block-trained checkpoints, otherwise ar",
+    )
     evaluate.add_argument("--cache-dir", default="cache/f3")
     evaluate.add_argument(
         "--use-feature-cache",

@@ -107,6 +107,12 @@ def _batch_loss(
     event_class_loss_weight: float = 0.0,
     event_class_indices: dict[str, int] | None = None,
     diffusion_eps: float = 1e-3,
+    diffusion_training_block_size: int | None = None,
+    joint_diffusion_weight: float = 0.3,
+    components: dict[str, torch.Tensor] | None = None,
+    global_diffusion: bool = False,
+    diffusion_group_tokens: int | None = None,
+    diffusion_group_examples: int | None = None,
 ) -> torch.Tensor:
     get_many = getattr(feature_cache, "get_many", None)
     items = get_many(examples) if get_many is not None else [feature_cache.get(example) for example in examples]
@@ -129,12 +135,52 @@ def _batch_loss(
             )
             event_encoding = (embeddings, event_mask)
             class_loss = F.cross_entropy(logits[labeled], targets[labeled], reduction="sum")
-    encoding_args = {"event_encoding": event_encoding} if event_encoding is not None else {}
-    if mode == "diffusion":
-        loss = language_model.batch_diffusion_loss(
-            adapter, features, masks, questions, answers,
-            eps=diffusion_eps, **encoding_args,
+    if mode == "joint" and event_encoding is None:
+        event_encoding = adapter(
+            move_feature_tensor(features, language_model.device, floating=True),
+            move_feature_tensor(masks, language_model.device),
         )
+    encoding_args = {"event_encoding": event_encoding} if event_encoding is not None else {}
+    def diffusion_objective() -> torch.Tensor:
+        block_args = (
+            {"block_size": diffusion_training_block_size}
+            if diffusion_training_block_size is not None else {}
+        )
+        if not global_diffusion:
+            return language_model.batch_diffusion_loss(
+                adapter, features, masks, questions, answers,
+                eps=diffusion_eps, **encoding_args, **block_args,
+            )
+        sums, counts = language_model.batch_diffusion_loss_stats(
+            adapter, features, masks, questions, answers,
+            eps=diffusion_eps, **encoding_args, **block_args,
+        )
+        numerator, denominator = sums.sum(), counts.sum()
+        if components is not None:
+            components["diffusion_sum"] = numerator.detach()
+            components["diffusion_count"] = denominator.detach()
+        loss = numerator / denominator
+        if diffusion_group_tokens is not None:
+            if diffusion_group_examples is None:
+                raise ValueError("Diffusion group example count is required with its token count")
+            loss = loss * (denominator * diffusion_group_examples / (diffusion_group_tokens * len(examples)))
+        return loss
+
+    base_loss = None
+    if mode == "joint":
+        ar_loss = language_model.batch_loss(adapter, features, masks, questions, answers, **encoding_args)
+        loss = ar_loss
+        base_loss = ar_loss
+        if components is not None:
+            components["ar"] = ar_loss.detach()
+        if joint_diffusion_weight:
+            diffusion_loss = diffusion_objective()
+            loss = loss + joint_diffusion_weight * diffusion_loss
+            if components is not None:
+                components["diffusion"] = diffusion_loss.detach()
+    elif mode == "diffusion":
+        loss = diffusion_objective()
+        base_loss = loss * 0
     elif len(examples) == 1:
         loss = language_model.loss(
             adapter, *items[0], questions[0], answers[0], **encoding_args
@@ -183,6 +229,10 @@ def _batch_loss(
             loss = matched.mean() + grounding_loss_weight * ranking
     if class_loss is not None:
         loss = loss + event_class_loss_weight * class_loss / len(examples)
+        if base_loss is not None:
+            base_loss = base_loss + event_class_loss_weight * class_loss / len(examples)
+    if global_diffusion and components is not None and base_loss is not None:
+        components["base"] = base_loss.detach()
     return loss
 
 
@@ -264,6 +314,21 @@ def _initialize_adapter(
         raise ValueError(f"Initial adapter has incompatible weights: missing={missing}, unexpected={unexpected}")
 
 
+def _global_answer_token_count(
+    examples: list[Example], language_model: NemotronLanguageModel,
+    device: torch.device, world_size: int,
+) -> int:
+    count = torch.tensor(
+        sum(language_model._answer_ids(example.answer).numel() for example in examples),
+        device=device, dtype=torch.long,
+    )
+    if world_size > 1:
+        dist.all_reduce(count, op=dist.ReduceOp.SUM)
+    if count.item() <= 0:
+        raise ValueError("Diffusion optimizer group has no answer tokens")
+    return int(count.item())
+
+
 def _log_progress(
     handle: Any,
     rank: int,
@@ -276,19 +341,29 @@ def _log_progress(
     losses: list[float],
     started: float,
     learning_rate: float | None = None,
+    diffusion_totals: tuple[list[float], float, float, float] | None = None,
 ) -> None:
-    totals = torch.tensor([sum(losses), len(losses)], device=device, dtype=torch.float64)
+    if diffusion_totals is None:
+        totals = torch.tensor([sum(losses), len(losses)], device=device, dtype=torch.float64)
+    else:
+        base, numerator, denominator, _ = diffusion_totals
+        totals = torch.tensor(
+            [sum(base), len(base), numerator, denominator], device=device, dtype=torch.float64
+        )
     if world_size > 1:
         dist.all_reduce(totals, op=dist.ReduceOp.SUM)
     if rank != 0:
         return
     elapsed = time.perf_counter() - started
+    mean_loss = (totals[0] / totals[1]).item()
+    if diffusion_totals is not None and totals[3].item():
+        mean_loss += diffusion_totals[3] * (totals[2] / totals[3]).item()
     record = {
         "epoch": epoch,
         "phase": phase,
         "completed_examples": completed,
         "total_examples": total,
-        "mean_loss": (totals[0] / totals[1]).item(),
+        "mean_loss": mean_loss,
         "elapsed_seconds": elapsed,
         "estimated_remaining_seconds": elapsed * (total - completed) / completed,
         "rank0_gpu_allocated_gib": (
@@ -832,12 +907,23 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     if (args.epochs <= 0 or args.gradient_accumulation_steps <= 0
             or args.micro_batch_size <= 0 or args.log_every <= 0 or args.pool_size <= 0):
         raise ValueError("epochs, gradient accumulation, micro-batch size, log interval, and pool size must be positive")
-    if args.mode == "diffusion" and args.backend not in ("f3", "f3-clip"):
+    if args.mode in ("diffusion", "joint") and args.backend not in ("f3", "f3-clip"):
         raise ValueError("The diffusion comparison uses the F3 or F3-CLIP encoder")
     if args.mode == "diffusion" and args.micro_batch_size <= 0:
         raise ValueError("Diffusion mode requires a positive micro-batch size")
     if not math.isfinite(args.diffusion_eps) or not 0 < args.diffusion_eps < 1:
         raise ValueError("diffusion eps must be finite and in (0, 1)")
+    if args.diffusion_training_block_size is not None:
+        if args.mode not in ("diffusion", "joint") or args.diffusion_training_block_size <= 0:
+            raise ValueError("Diffusion training block size requires diffusion or joint mode and must be positive")
+    if not math.isfinite(args.joint_diffusion_weight) or args.joint_diffusion_weight <= 0:
+        raise ValueError("joint diffusion weight must be finite and positive")
+    if args.joint_ar_warmup_epochs < 0 or args.joint_ar_warmup_epochs >= args.epochs:
+        raise ValueError("joint AR warmup epochs must be non-negative and smaller than epochs")
+    if args.joint_ar_warmup_epochs and args.mode != "joint":
+        raise ValueError("joint AR warmup requires joint mode")
+    if args.mode == "joint" and args.diffusion_training_block_size is None:
+        args.diffusion_training_block_size = 32
     if not math.isfinite(args.grounding_loss_weight) or args.grounding_loss_weight < 0:
         raise ValueError("grounding loss weight must be finite and non-negative")
     if not math.isfinite(args.grounding_margin) or args.grounding_margin < 0:
@@ -1148,8 +1234,8 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
     }
     adapter = build_adapter({**extractor_config, **adapter_config}).to(device)
     default_dir = f"runs/{args.backend}_nemotron"
-    if args.mode == "diffusion":
-        default_dir += "_diffusion"
+    if args.mode in ("diffusion", "joint"):
+        default_dir += f"_{args.mode}"
     output_dir = Path(args.output_dir or default_dir)
     if args.save_every_epoch and (output_dir / "checkpoints").exists():
         raise FileExistsError(f"Refusing to overwrite checkpoints in {output_dir}")
@@ -1211,7 +1297,15 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "micro_batch_size": args.micro_batch_size,
         "diffusion_eps": args.diffusion_eps,
-        "diffusion_loss_normalization": "eligible_answer_tokens" if args.mode == "diffusion" else None,
+        "diffusion_training_block_size": args.diffusion_training_block_size,
+        "joint_diffusion_weight": args.joint_diffusion_weight if args.mode == "joint" else None,
+        "joint_ar_warmup_epochs": args.joint_ar_warmup_epochs if args.mode == "joint" else None,
+        "diffusion_loss_normalization": (
+            "global_answer_tokens" if args.mode in ("diffusion", "joint")
+            and args.diffusion_loss_normalization == "global_answer_tokens"
+            else "eligible_block_tokens" if args.diffusion_training_block_size is not None
+            else "eligible_answer_tokens" if args.mode in ("diffusion", "joint") else None
+        ),
         "data_workers": args.data_workers,
         "precompute_clip_cache": args.precompute_clip_cache,
         "learning_rate": args.learning_rate,
@@ -1274,6 +1368,14 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             shuffled = list(train_examples)
             random.Random(args.seed + epoch).shuffle(shuffled)
             train_losses: list[float] = []
+            train_components: dict[str, list[float]] = {"ar": [], "diffusion": []}
+            train_diffusion_sum = train_diffusion_count = 0.0
+            train_base_losses: list[float] = []
+            warmup = args.mode == "joint" and epoch <= args.joint_ar_warmup_epochs
+            global_diffusion = (
+                args.mode in ("diffusion", "joint")
+                and args.diffusion_loss_normalization == "global_answer_tokens"
+            )
             prefetch = getattr(feature_cache, "prefetch", None)
             if prefetch is not None:
                 local_examples = (
@@ -1289,16 +1391,41 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 ]
                 optimizer.zero_grad(set_to_none=True)
                 local_group = group[rank::world_size]
+                group_tokens = (
+                    _global_answer_token_count(local_group, language_model, device, world_size)
+                    if global_diffusion and not warmup else None
+                )
                 for batch_start in range(0, len(local_group), args.micro_batch_size):
                     batch = local_group[batch_start:batch_start + args.micro_batch_size]
+                    components: dict[str, torch.Tensor] = {}
+                    joint_args = ({
+                        "joint_diffusion_weight": 0.0 if warmup else args.joint_diffusion_weight,
+                        "components": components,
+                    } if args.mode == "joint" else {})
+                    if global_diffusion:
+                        joint_args.update(
+                            global_diffusion=True, diffusion_group_tokens=group_tokens,
+                            diffusion_group_examples=len(group),
+                        )
+                        if args.mode == "diffusion":
+                            joint_args["components"] = components
                     loss = _batch_loss(
                         batch, feature_cache, language_model, adapter, args.mode,
                         args.grounding_loss_weight, args.grounding_margin,
                         args.event_class_loss_weight, event_class_indices,
-                        args.diffusion_eps,
+                        args.diffusion_eps, args.diffusion_training_block_size,
+                        **joint_args,
                     )
                     (loss * (len(batch) / len(group))).backward()
                     train_losses.extend([float(loss.detach().item())] * len(batch))
+                    for name in ("ar", "diffusion"):
+                        if name in components:
+                            train_components[name].extend([float(components[name].item())] * len(batch))
+                    if "diffusion_sum" in components:
+                        train_diffusion_sum += components["diffusion_sum"].item()
+                        train_diffusion_count += components["diffusion_count"].item()
+                    if "base" in components:
+                        train_base_losses.extend([float(components["base"].item())] * len(batch))
                 if world_size > 1:
                     gradients = []
                     for parameter in trainable_parameters:
@@ -1329,6 +1456,10 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         progress_handle, rank, world_size, device, epoch, "train",
                         completed, len(shuffled), train_losses, epoch_started,
                         learning_rate=optimizer.param_groups[0]["lr"],
+                        diffusion_totals=(
+                            train_base_losses, train_diffusion_sum, train_diffusion_count,
+                            args.joint_diffusion_weight if args.mode == "joint" else 1.0,
+                        ) if global_diffusion else None,
                     )
 
             prefetch_context.close()
@@ -1342,6 +1473,9 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 torch.cuda.max_memory_reserved(device) / 1024**3 if device.type == "cuda" else None
             )
             validation_loss: float | None = None
+            validation_components: dict[str, list[float]] = {"ar": [], "diffusion": []}
+            validation_diffusion_sum = validation_diffusion_count = 0.0
+            validation_base_losses: list[float] = []
             if validation_examples:
                 adapter.eval()
                 validation_losses: list[float] = []
@@ -1356,19 +1490,42 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         batch = group[rank::world_size]
                         if batch:
                             loss_args = (
-                                {"diffusion_eps": args.diffusion_eps} if args.mode == "diffusion" else {}
+                                {
+                                    "diffusion_eps": args.diffusion_eps,
+                                    "diffusion_training_block_size": args.diffusion_training_block_size,
+                                } if args.mode in ("diffusion", "joint") else {}
                             )
+                            components = {}
+                            if args.mode == "joint":
+                                loss_args.update(
+                                    joint_diffusion_weight=args.joint_diffusion_weight,
+                                    components=components,
+                                )
+                            if global_diffusion:
+                                loss_args.update(global_diffusion=True, components=components)
                             loss = _batch_loss(
                                 batch, validation_cache, language_model, adapter, args.mode,
                                 **loss_args,
                             )
                             validation_losses.extend([float(loss.item())] * len(batch))
+                            for name in ("ar", "diffusion"):
+                                if name in components:
+                                    validation_components[name].extend([float(components[name].item())] * len(batch))
+                            if "diffusion_sum" in components:
+                                validation_diffusion_sum += components["diffusion_sum"].item()
+                                validation_diffusion_count += components["diffusion_count"].item()
+                            if "base" in components:
+                                validation_base_losses.extend([float(components["base"].item())] * len(batch))
                         completed = start + len(group)
                         step = start // validation_group_size + 1
                         if step == 1 or step % args.log_every == 0 or completed == len(validation_examples):
                             _log_progress(
                                 progress_handle, rank, world_size, device, epoch, "validation",
                                 completed, len(validation_examples), validation_losses, validation_started,
+                                diffusion_totals=(
+                                    validation_base_losses, validation_diffusion_sum, validation_diffusion_count,
+                                    args.joint_diffusion_weight if args.mode == "joint" else 1.0,
+                                ) if global_diffusion else None,
                             )
                 prefetch_context.close()
                 totals = torch.tensor(
@@ -1377,6 +1534,20 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 if world_size > 1:
                     dist.all_reduce(totals, op=dist.ReduceOp.SUM)
                 validation_loss = (totals[0] / totals[1]).item()
+                if global_diffusion:
+                    diffusion_totals = torch.tensor(
+                        [validation_diffusion_sum, validation_diffusion_count,
+                         sum(validation_components["ar"]), len(validation_components["ar"])],
+                        device=device, dtype=torch.float64,
+                    )
+                    if world_size > 1:
+                        dist.all_reduce(diffusion_totals, op=dist.ReduceOp.SUM)
+                    diffusion_mean = (diffusion_totals[0] / diffusion_totals[1]).item()
+                    validation_loss = (
+                        (diffusion_totals[2] / diffusion_totals[3]).item()
+                        + args.joint_diffusion_weight * diffusion_mean
+                        if args.mode == "joint" else diffusion_mean
+                    )
 
             totals = torch.tensor(
                 [sum(train_losses), len(train_losses)], device=device, dtype=torch.float64
@@ -1384,6 +1555,17 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
             if world_size > 1:
                 dist.all_reduce(totals, op=dist.ReduceOp.SUM)
             mean_train_loss = (totals[0] / totals[1]).item()
+            if global_diffusion:
+                global_totals = torch.tensor(
+                    [sum(train_base_losses), len(train_base_losses), train_diffusion_sum, train_diffusion_count],
+                    device=device, dtype=torch.float64,
+                )
+                if world_size > 1:
+                    dist.all_reduce(global_totals, op=dist.ReduceOp.SUM)
+                mean_train_loss = (global_totals[0] / global_totals[1]).item()
+                if global_totals[3].item():
+                    coefficient = args.joint_diffusion_weight if args.mode == "joint" else 1.0
+                    mean_train_loss += coefficient * (global_totals[2] / global_totals[3]).item()
             elapsed = time.perf_counter() - epoch_started
             record = {
                 "epoch": epoch,
@@ -1400,6 +1582,32 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                 "rank0_train_peak_allocated_gib": train_peak_allocated,
                 "rank0_train_peak_reserved_gib": train_peak_reserved,
             }
+            if args.mode == "joint":
+                for phase, values in (("train", train_components), ("validation", validation_components)):
+                    for name, losses in values.items():
+                        component_totals = torch.tensor(
+                            [sum(losses), len(losses)], device=device, dtype=torch.float64
+                        )
+                        if world_size > 1:
+                            dist.all_reduce(component_totals, op=dist.ReduceOp.SUM)
+                        record[f"{phase}_{name}_loss"] = (
+                            (component_totals[0] / component_totals[1]).item()
+                            if component_totals[1].item() else None
+                        )
+                if global_diffusion:
+                    diffusion_totals = torch.tensor(
+                        [train_diffusion_sum, train_diffusion_count,
+                         validation_diffusion_sum, validation_diffusion_count],
+                        device=device, dtype=torch.float64,
+                    )
+                    if world_size > 1:
+                        dist.all_reduce(diffusion_totals, op=dist.ReduceOp.SUM)
+                    for phase, offset in (("train", 0), ("validation", 2)):
+                        record[f"{phase}_diffusion_loss"] = (
+                            (diffusion_totals[offset] / diffusion_totals[offset + 1]).item()
+                            if diffusion_totals[offset + 1].item() else None
+                        )
+                record["joint_ar_warmup"] = warmup
             if rank == 0:
                 assert metrics_handle is not None
                 metrics_handle.write(json.dumps(record) + "\n")
@@ -1411,11 +1619,12 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                     f"rank0_train_peak_allocated_gib={train_peak_allocated}"
                 )
 
-            is_best = validation_loss is None or validation_loss < best_validation_loss
+            is_best = not warmup and (validation_loss is None or validation_loss < best_validation_loss)
             if rank == 0:
                 checkpoint_config = {
                     **model_config,
                     "training_phase": record["training_phase"],
+                    **({"joint_ar_warmup": warmup} if args.mode == "joint" else {}),
                     "f3_finetuned": bool(source_config.get("f3_finetuned", False))
                     or record["training_phase"] == "joint",
                 }
@@ -1444,12 +1653,17 @@ def _run_training(args: Any, device: torch.device, rank: int, world_size: int) -
                         for example in validation_examples[:args.visualization_examples]:
                             features, mask = validation_cache.get(example)
                             generate = (
-                                language_model.generate_diffusion if args.mode == "diffusion"
+                                language_model.generate_diffusion if args.mode in ("diffusion", "joint")
                                 else language_model.generate
                             )
                             prediction, _, _ = generate(
                                 adapter, features, mask, example.question,
                                 max_new_tokens=args.visualization_max_new_tokens,
+                                **({
+                                    "block_size": args.diffusion_training_block_size,
+                                    "ar_seed": False,
+                                } if args.mode in ("diffusion", "joint")
+                                     and args.diffusion_training_block_size is not None else {}),
                             )
                             rows.append({
                                 "event_data": example.event_data, "question": example.question,

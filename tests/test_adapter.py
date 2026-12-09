@@ -2,6 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 import copy
+import math
 import numpy as np
 from types import SimpleNamespace
 from transformers.tokenization_utils_base import BatchEncoding
@@ -1606,7 +1607,10 @@ def _batched_diffusion_model():
             for layer in self.layers:
                 assert layer.self_attn.diffusion_lm
                 hidden = hidden + layer.self_attn(
-                    hidden, **({"diffusion_padding_mask": padding_mask} if padding_mask is not None else {}),
+                    hidden, **{
+                        key: kwargs[key] for key in ("diffusion_padding_mask", "diffusion_attention_mask")
+                        if key in kwargs
+                    },
                 )
             return SimpleNamespace(last_hidden_state=hidden)
 
@@ -1699,4 +1703,160 @@ def test_batched_diffusion_all_zero_masks_returns_differentiable_zeros():
     losses.mean().backward()
     torch.testing.assert_close(event_embeddings.grad, torch.zeros_like(event_embeddings))
     assert lm.model.encoder.calls == 0
+
+
+def test_batched_diffusion_loss_stats_scale_selected_block_sums():
+    lm = _batched_diffusion_model()
+    lm._answer_ids = lambda answer: torch.tensor(
+        [[4, 5, 6, 7, 8]] if answer == "five" else [[4, 5]]
+    )
+    event_embeddings = torch.randn(2, 2, 4, requires_grad=True)
+    event_mask = torch.ones(2, 2, dtype=torch.bool)
+    features = torch.ones(2, 2, 3)
+    noises = [
+        (torch.tensor(0.25), torch.ones(1, 5, dtype=torch.bool)),
+        (torch.tensor(0.5), torch.ones(1, 2, dtype=torch.bool)),
+    ]
+    captured = {}
+    hook = lm.model.diffusion_head.register_forward_hook(
+        lambda module, args, output: captured.update(logits=output.detach().clone())
+    )
+    try:
+        loss_sums, answer_lengths = lm.batch_diffusion_loss_stats(
+            None, features, event_mask, ["short", "short"], ["five", "two"],
+            event_encoding=(event_embeddings, event_mask), noises=noises,
+            block_size=3, block_indices=[1, 0],
+        )
+    finally:
+        hook.remove()
+
+    logits = captured["logits"]
+    token_losses = F.cross_entropy(
+        logits, torch.tensor([7, 8, 4, 5]), reduction="none",
+    )
+    expected_selected_sums = torch.stack((
+        token_losses[:2].sum() / 0.25,
+        token_losses[2:].sum() / 0.5,
+    ))
+    torch.testing.assert_close(loss_sums, expected_selected_sums * torch.tensor([2, 1]))
+    torch.testing.assert_close(answer_lengths, torch.tensor([5, 2]))
+
+    loss_sums.sum().backward()
+    assert torch.isfinite(event_embeddings.grad).all()
+    assert event_embeddings.grad.abs().sum() > 0
+
+    legacy_losses = lm.batch_diffusion_losses(
+        None, features, event_mask, ["short", "short"], ["five", "two"],
+        event_encoding=(event_embeddings.detach(), event_mask), noises=noises,
+        block_size=3, block_indices=[1, 0],
+    )
+    torch.testing.assert_close(legacy_losses, expected_selected_sums / torch.tensor([2, 2]))
+
+
+def test_batched_diffusion_loss_stats_zero_masks_keep_full_counts_and_gradients():
+    lm = _batched_diffusion_model()
+    event_embeddings = torch.randn(2, 2, 4, requires_grad=True)
+    event_mask = torch.ones(2, 2, dtype=torch.bool)
+    loss_sums, answer_lengths = lm.batch_diffusion_loss_stats(
+        None, torch.ones(2, 2, 3), event_mask, ["short", "short"], ["short", "long"],
+        event_encoding=(event_embeddings, event_mask),
+        noises=[
+            (torch.tensor(0.5), torch.zeros(1, 2, dtype=torch.bool)),
+            (torch.tensor(0.5), torch.zeros(1, 3, dtype=torch.bool)),
+        ],
+        block_size=2, block_indices=[0, 1],
+    )
+    torch.testing.assert_close(loss_sums, torch.zeros(2))
+    torch.testing.assert_close(answer_lengths, torch.tensor([2, 3]))
+    loss_sums.sum().backward()
+    torch.testing.assert_close(event_embeddings.grad, torch.zeros_like(event_embeddings))
+    assert lm.model.encoder.calls == 0
+
+
+def test_uniform_block_sampling_weights_32_and_4_token_blocks_by_length():
+    lm = _batched_diffusion_model()
+    lm._answer_ids = lambda _: torch.full((1, 36), 4, dtype=torch.long)
+    with torch.no_grad():
+        lm.model.diffusion_head.weight.zero_()
+        lm.model.diffusion_head.bias.zero_()
+    event_mask = torch.ones(1, 1, dtype=torch.bool)
+    encoding = (torch.randn(1, 1, 4), event_mask)
+    contributions = []
+    for index in (0, 1):
+        sums, counts = lm.batch_diffusion_loss_stats(
+            None, torch.ones(1, 1, 3), event_mask, ["short"], ["answer"],
+            event_encoding=encoding, noises=[(torch.tensor(1.0), torch.ones(1, 36, dtype=torch.bool))],
+            block_size=32, block_indices=[index],
+        )
+        contributions.append((sums / counts).item())
+    assert contributions[0] / contributions[1] == pytest.approx(8.0)
+    assert sum(contributions) / 2 == pytest.approx(math.log(16))
+
+
+def test_block_diffusion_causal_prefix_and_masked_tail():
+    lm = _batched_diffusion_model()
+    lm._answer_ids = lambda _: torch.tensor([[4, 5, 6, 7, 8]])
+    embeddings = torch.randn(2, 2, 4, requires_grad=True)
+    event_mask = torch.tensor([[True, True], [True, False]])
+    features = torch.ones(2, 2, 3)
+    noises = [(torch.tensor(1.0), torch.ones(1, 5, dtype=torch.bool))] * 2
+    observed = {}
+
+    def capture(module, args, kwargs):
+        observed["inputs"] = kwargs["inputs_embeds"].detach().clone()
+        observed["mask"] = kwargs["diffusion_attention_mask"].clone()
+
+    hook = lm.model.encoder.register_forward_pre_hook(capture, with_kwargs=True)
+    head_hook = lm.model.diffusion_head.register_forward_hook(
+        lambda module, args, output: observed.update(logits=output.detach().clone())
+    )
+    try:
+        loss = lm.batch_diffusion_losses(
+            None, features, event_mask, ["short", "long"], ["a", "a"],
+            event_encoding=(embeddings, event_mask), noises=noises,
+            block_size=3, block_indices=[1, 0],
+        )
+    finally:
+        hook.remove()
+        head_hook.remove()
+    assert torch.isfinite(loss).all()
+    torch.testing.assert_close(
+        loss[0], F.cross_entropy(observed["logits"][:2], torch.tensor([7, 8]))
+    )
+    loss.mean().backward()
+    assert torch.isfinite(embeddings.grad).all()
+    # First example: two visual + one prompt + three clean answer tokens, then
+    # a three-token block containing two targets and one mask beyond EOS.
+    mask = observed["mask"][0, 0]
+    assert mask[:6, :6].equal(torch.ones(6, 6, dtype=torch.bool).tril())
+    assert not mask[:6, 6:].any()
+    assert mask[6:9, :9].all()
+    expected_tail = lm.model.get_input_embeddings()(torch.tensor(15))
+    torch.testing.assert_close(observed["inputs"][0, 8], expected_tail)
+    # The second, shorter sequence has no attention to batch padding.
+    assert not observed["mask"][1, :, :, 7:].any()
+
+
+def test_fully_masked_diffusion_decodes_first_token_and_one_token_blocks():
+    lm, calls = _diffusion_decoding_model(high_confidence=True)
+    text, tokens, nfe = lm.generate_diffusion(
+        None, None, None, "q", max_new_tokens=2, block_size=1, ar_seed=False,
+    )
+    assert (text, tokens, nfe) == ("[3, 3]", 2, 4)
+    assert [call[3] for call in calls] == [False, True, False, True]
+
+
+@pytest.mark.parametrize("tokens", [[4, 5], [4, 5, 6]])
+def test_answer_ids_append_eos_once(tokens):
+    class Tokenizer:
+        eos_token_id = 6
+
+        def __call__(self, answer, **kwargs):
+            return SimpleNamespace(input_ids=torch.tensor([tokens]))
+
+    lm = NemotronLanguageModel.__new__(NemotronLanguageModel)
+    lm.device = torch.device("cpu")
+    lm.tokenizer = Tokenizer()
+    lm.model = SimpleNamespace(config=SimpleNamespace(eos_token_id=6))
+    assert lm._answer_ids("answer").tolist() == [[4, 5, 6]]
 

@@ -40,13 +40,17 @@ def _diffusion_padding_sdpa(
     attention_mask: torch.Tensor | None,
     *,
     diffusion_padding_mask: torch.Tensor,
+    diffusion_attention_mask: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
     # NVIDIA drops attention_mask in diffusion mode but forwards extra kwargs.
     return sdpa_attention_forward(
-        module, query, key, value, diffusion_padding_mask[:, None, None, :], **kwargs,
+        module, query, key, value,
+        diffusion_padding_mask[:, None, None, :] if diffusion_attention_mask is None
+        else diffusion_attention_mask,
+        **kwargs,
     )
 
 
@@ -1243,10 +1247,11 @@ class NemotronLanguageModel:
         answers: list[str],
         event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
         eps: float = 1e-3,
+        block_size: int | None = None,
     ) -> torch.Tensor:
         return self.batch_diffusion_losses(
             adapter, features, window_mask, questions, answers,
-            event_encoding=event_encoding, eps=eps,
+            event_encoding=event_encoding, eps=eps, block_size=block_size,
         ).mean()
 
     def batch_diffusion_losses(
@@ -1259,7 +1264,49 @@ class NemotronLanguageModel:
         event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
         eps: float = 1e-3,
         noises: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        block_size: int | None = None,
+        block_indices: list[int] | None = None,
     ) -> torch.Tensor:
+        loss_sums, loss_lengths, _, _ = self._batch_diffusion_loss_components(
+            adapter, features, window_mask, questions, answers,
+            event_encoding=event_encoding, eps=eps, noises=noises,
+            block_size=block_size, block_indices=block_indices,
+        )
+        return loss_sums / loss_lengths
+
+    def batch_diffusion_loss_stats(
+        self,
+        adapter: nn.Module,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
+        questions: list[str],
+        answers: list[str],
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
+        eps: float = 1e-3,
+        noises: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        block_size: int | None = None,
+        block_indices: list[int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        loss_sums, _, answer_lengths, block_counts = self._batch_diffusion_loss_components(
+            adapter, features, window_mask, questions, answers,
+            event_encoding=event_encoding, eps=eps, noises=noises,
+            block_size=block_size, block_indices=block_indices,
+        )
+        return loss_sums * block_counts, answer_lengths
+
+    def _batch_diffusion_loss_components(
+        self,
+        adapter: nn.Module,
+        features: FeatureTensor,
+        window_mask: FeatureTensor,
+        questions: list[str],
+        answers: list[str],
+        event_encoding: tuple[torch.Tensor, torch.Tensor] | None = None,
+        eps: float = 1e-3,
+        noises: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        block_size: int | None = None,
+        block_indices: list[int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         feature_batch = features[0] if isinstance(features, tuple) else features
         mask_batch = window_mask[0] if isinstance(window_mask, tuple) else window_mask
         batch_size = len(questions)
@@ -1269,6 +1316,10 @@ class NemotronLanguageModel:
             raise ValueError("Batch window masks must match the number of questions")
         if noises is not None and len(noises) != batch_size:
             raise ValueError("Diffusion noise draws must match the batch size")
+        if block_size is not None and block_size <= 0:
+            raise ValueError("Diffusion training block size must be positive")
+        if block_indices is not None and (block_size is None or len(block_indices) != batch_size):
+            raise ValueError("Block indices require a block size and must match the batch size")
         mask_id = self.model.config.mask_token_id
         if mask_id is None:
             raise RuntimeError("Nemotron does not define a diffusion mask token")
@@ -1282,7 +1333,8 @@ class NemotronLanguageModel:
             event_embeddings, event_mask = event_encoding
         event_embeddings = event_embeddings.to(self.dtype)
         embedding_layer = self.model.get_input_embeddings()
-        embeddings, labels, masked_positions, probabilities, answer_lengths = [], [], [], [], []
+        embeddings, labels, masked_positions, probabilities = [], [], [], []
+        answer_lengths, full_answer_lengths, block_counts, active_starts = [], [], [], []
         for i, (question, answer) in enumerate(zip(questions, answers, strict=True)):
             prompt_ids, answer_ids = self._prompt_ids(question), self._answer_ids(answer)
             probability, masked = self._diffusion_noise(
@@ -1291,24 +1343,64 @@ class NemotronLanguageModel:
             prefix = torch.cat((
                 event_embeddings[i][event_mask[i].bool()], embedding_layer(prompt_ids)[0],
             ))
-            noisy_ids = answer_ids.masked_fill(masked, mask_id)
+            if block_size is None:
+                noisy_ids = answer_ids.masked_fill(masked, mask_id)
+                selected_labels = answer_ids
+                selected_mask = masked
+                blocks = 1
+            else:
+                blocks = (answer_ids.shape[1] + block_size - 1) // block_size
+                block_index = (
+                    int(torch.randint(blocks, ()).item())
+                    if block_indices is None else block_indices[i]
+                )
+                if not 0 <= block_index < blocks:
+                    raise ValueError("Diffusion block index is outside the answer")
+                start = block_index * block_size
+                active_ids = answer_ids[:, start:start + block_size]
+                selected_mask = masked[:, start:start + block_size]
+                noisy_active = active_ids.masked_fill(selected_mask, mask_id)
+                pad = block_size - active_ids.shape[1]
+                noisy_active = F.pad(noisy_active, (0, pad), value=mask_id)
+                selected_labels = F.pad(active_ids, (0, pad), value=-100)
+                selected_mask = F.pad(selected_mask, (0, pad), value=False)
+                prefix = torch.cat((prefix, embedding_layer(answer_ids[:, :start])[0]))
+                noisy_ids = noisy_active
+                active_starts.append(prefix.shape[0])
             embeddings.append(torch.cat((prefix, embedding_layer(noisy_ids)[0])))
             labels.append(torch.cat((
                 torch.full((prefix.shape[0],), -100, dtype=torch.long, device=self.device),
-                answer_ids[0],
+                selected_labels[0],
             )))
             masked_positions.append(torch.cat((
-                torch.zeros(prefix.shape[0], dtype=torch.bool, device=self.device), masked[0],
+                torch.zeros(prefix.shape[0], dtype=torch.bool, device=self.device), selected_mask[0],
             )))
             probabilities.append(probability)
-            answer_lengths.append(answer_ids.numel())
+            answer_lengths.append(answer_ids.numel() if block_size is None else active_ids.numel())
+            full_answer_lengths.append(answer_ids.numel())
+            block_counts.append(blocks)
         inputs = nn.utils.rnn.pad_sequence(embeddings, batch_first=True)
         labels_batch = nn.utils.rnn.pad_sequence(labels, batch_first=True, padding_value=-100)
         masked_batch = nn.utils.rnn.pad_sequence(masked_positions, batch_first=True)
         if not masked_batch.any():
-            return inputs.float().sum(dim=(1, 2)) * 0
+            zero_sums = inputs.float().sum(dim=(1, 2)) * 0
+            return (
+                zero_sums,
+                torch.tensor(answer_lengths, device=self.device),
+                torch.tensor(full_answer_lengths, device=self.device),
+                torch.tensor(block_counts, device=self.device),
+            )
         lengths = torch.tensor([item.shape[0] for item in embeddings], device=self.device)
         padding_mask = torch.arange(inputs.shape[1], device=self.device)[None, :] < lengths[:, None]
+        attention_args = {}
+        if block_size is not None:
+            positions = torch.arange(inputs.shape[1], device=self.device)
+            query, key = positions[None, :, None], positions[None, None, :]
+            starts = torch.tensor(active_starts, device=self.device)[:, None, None]
+            allowed = (key <= query) | ((query >= starts) & (key < lengths[:, None, None]))
+            attention_args["diffusion_attention_mask"] = (
+                allowed & padding_mask[:, None, :]
+            )[:, None, :, :]
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
         ALL_ATTENTION_FUNCTIONS.register("event_llm_diffusion_padding_sdpa", _diffusion_padding_sdpa)
@@ -1321,6 +1413,7 @@ class NemotronLanguageModel:
                 inputs_embeds=inputs,
                 attention_mask=padding_mask,
                 diffusion_padding_mask=padding_mask,
+                **attention_args,
                 use_cache=False,
             )
         finally:
@@ -1332,7 +1425,12 @@ class NemotronLanguageModel:
         p_mask = torch.stack(probabilities).reshape(batch_size)
         loss_sums = torch.zeros(batch_size, dtype=token_loss.dtype, device=self.device)
         loss_sums = loss_sums.scatter_add(0, sample_ids, token_loss / p_mask[sample_ids])
-        return loss_sums / torch.tensor(answer_lengths, device=self.device)
+        return (
+            loss_sums,
+            torch.tensor(answer_lengths, device=self.device),
+            torch.tensor(full_answer_lengths, device=self.device),
+            torch.tensor(block_counts, device=self.device),
+        )
 
     def diffusion_loss(
         self,
@@ -1386,6 +1484,7 @@ class NemotronLanguageModel:
         steps: int | None = None,
         threshold: float | None = 0.9,
         temperature: float = 0.0,
+        ar_seed: bool = True,
     ) -> tuple[str, int, int]:
         if max_new_tokens <= 0 or block_size <= 0:
             raise ValueError("max_new_tokens and block_size must be positive")
@@ -1431,30 +1530,33 @@ class NemotronLanguageModel:
             use_causal_mask=True,
             use_cache=True,
         )
-        seed_logits = self.model.diffusion_head(prefill.last_hidden_state[:, -1:, :]).squeeze(1)
-        seed_logits[:, mask_id] = -torch.inf
-        if temperature > 0:
-            next_token = torch.multinomial(
-                torch.softmax(seed_logits / temperature, dim=-1), num_samples=1
-            )
-        else:
-            next_token = seed_logits.argmax(dim=-1, keepdim=True)
+        if ar_seed:
+            seed_logits = self.model.diffusion_head(prefill.last_hidden_state[:, -1:, :]).squeeze(1)
+            seed_logits[:, mask_id] = -torch.inf
+            if temperature > 0:
+                next_token = torch.multinomial(
+                    torch.softmax(seed_logits / temperature, dim=-1), num_samples=1
+                )
+            else:
+                next_token = seed_logits.argmax(dim=-1, keepdim=True)
         self._set_diffusion_attention(True)
         nfe = 1
         while generated_length < max_new_tokens:
             length = min(block_size, max_new_tokens - generated_length)
             block = generated[:, generated_length:generated_length + length]
-            block[:, 0] = next_token[:, 0]
-            if eos_id is not None and int(next_token[0, 0]) == eos_id:
-                generated_length += 1
-                break
+            if ar_seed:
+                block[:, 0] = next_token[:, 0]
+                if eos_id is not None and int(next_token[0, 0]) == eos_id:
+                    generated_length += 1
+                    break
             denoise_steps = length if steps is None else min(steps, length)
-            transfer_base = (length - 1) // denoise_steps
-            transfer_remainder = (length - 1) % denoise_steps
+            masked_count = length - int(ar_seed)
+            transfer_base = masked_count // denoise_steps
+            transfer_remainder = masked_count % denoise_steps
             cache_position = generation_positions[generated_length:generated_length + length]
             positions = block_positions[:length]
             control = 0
-            for step in range(denoise_steps if length > 1 else 0):
+            for step in range(denoise_steps if masked_count else 0):
                 unresolved = block[0] == mask_id
                 outputs = self.model.encoder(
                     inputs_embeds=embedding_layer(block),
@@ -1522,14 +1624,15 @@ class NemotronLanguageModel:
                 use_cache=True,
             )
             nfe += 1
-            next_seed_logits = self.model.diffusion_head(post.last_hidden_state[:, -1:, :]).squeeze(1)
-            next_seed_logits[:, mask_id] = -torch.inf
-            if temperature > 0:
-                next_token = torch.multinomial(
-                    torch.softmax(next_seed_logits / temperature, dim=-1), num_samples=1
-                )
-            else:
-                next_token = next_seed_logits.argmax(dim=-1, keepdim=True)
+            if ar_seed:
+                next_seed_logits = self.model.diffusion_head(post.last_hidden_state[:, -1:, :]).squeeze(1)
+                next_seed_logits[:, mask_id] = -torch.inf
+                if temperature > 0:
+                    next_token = torch.multinomial(
+                        torch.softmax(next_seed_logits / temperature, dim=-1), num_samples=1
+                    )
+                else:
+                    next_token = next_seed_logits.argmax(dim=-1, keepdim=True)
             self._set_diffusion_attention(True)
         self._use_causal_attention()
         output_ids = generated[0, :generated_length].tolist()

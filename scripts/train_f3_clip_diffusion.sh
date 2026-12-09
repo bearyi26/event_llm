@@ -4,14 +4,14 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export HF_HOME="${HF_HOME:-/workspace/.hf_home}"
 
-output=runs/f3_clip_instruction_diffusion
+output=runs/f3_clip_instruction_diffusion_block32_global
 if [[ -e "$output" ]]; then
   printf 'Refusing to overwrite existing output directory: %s\n' "$output" >&2
   exit 1
 fi
 
 .venv/bin/torchrun --standalone --nproc-per-node=2 -m event_llm.cli train \
-  --distributed --backend f3-clip --mode diffusion \
+  --distributed --backend f3-clip --mode diffusion --diffusion-training-block-size 32 \
   --data-root /workspace/datasets \
   --annotations /workspace/datasets/EventGPT_Instruction_Subset.json \
   --test-jsonl test.jsonl \

@@ -669,18 +669,17 @@ throughput measurements allow. With the default
 global accumulation of 8 on two GPUs, the largest effective micro-batch per
 GPU is 4. Larger batches can run out of memory depending on answer lengths.
 Diffusion mode supports parallel micro-batches with one Nemotron forward per
-micro-batch. Each example uses independent diffusion masking and per-answer
-losses are averaged across the batch. Invalid visual tokens are removed, and
+micro-batch. Each example uses independent diffusion masking. Invalid visual tokens are removed, and
 variable-length sequences are right-padded. A local SDPA attention backend
 supplies a non-causal key-padding mask that NVIDIA's diffusion attention otherwise
 discards; padding cannot influence valid tokens. The original attention backend
 is restored after the forward, leaving autoregressive and cached diffusion
 inference unchanged. No NVIDIA source files or model weights are modified.
-`scripts/train_f3_clip_diffusion.sh` uses micro-batch size 2. Larger values are
+`scripts/train_f3_clip_diffusion.sh` uses micro-batch size 4. Larger values are
 supported, but GPU memory depends on the longest sequence in the padded batch;
 increase only after measuring memory use. Gradient accumulation remains available
-for larger optimizer batches. Autoregressive and diffusion answer objectives
-remain separate.
+for larger optimizer batches. Joint mode uses separate AR and diffusion forwards
+with a shared visual encoding; it generally needs more memory than either mode.
 
 Fresh F3 and CLIP features and their window masks stay on the extractor's device
 through adapter consumption, avoiding a GPU-to-CPU-to-GPU round trip. Disk cache
@@ -788,18 +787,82 @@ For the secondary experiment, train a separate F3 or F3+CLIP adapter with
 `--mode diffusion` and the same budget as the corresponding autoregressive run.
 Training uses NVIDIA-style uniform diffusion masking with mask probabilities
 sampled from `[eps, 1]`, `eps=1e-3`, and inverse-\(p_{\text{mask}}\) weighted
-masked-token cross-entropy. The diffusion run uses the diffusion objective only;
-each weighted loss sum is divided by the number of eligible answer tokens
-(including EOS), then averaged over examples. This per-answer objective is
-explicitly different from NVIDIA's external masked-token-count normalization.
+masked-token cross-entropy. The diffusion run uses the diffusion objective only.
+By default, the weighted loss sums are divided by the total number of eligible
+answer tokens, including EOS, across the entire optimizer batch, micro-batches
+and distributed ranks. There is no additional division by batch size.
+`--diffusion-loss-normalization legacy_per_example` restores the former
+per-example averaging. The default objective is different from NVIDIA's external
+masked-token-count normalization.
 No token is forced to be masked; zero-mask samples contribute a differentiable
 zero language loss.
 Event-class supervision and micro-batches are supported. Grounding ranking loss
 and autoregressive answer loss remain excluded from the diffusion path.
 
-Evaluation detects the mode from the checkpoint. Default diffusion decoding uses
-32-token blocks and confidence threshold 0.9; the first token of each block is
-seeded by an autoregressive causal pass. Remaining tokens are denoised adaptively
+For an experimental inference-aligned objective, add
+`--diffusion-training-block-size 32` to a diffusion training command. Each
+example selects one answer block uniformly: the visual/question prefix and
+previous clean answer tokens use causal attention, while the active noisy block
+attends bidirectionally to itself and the preceding context. The active block
+is padded with mask tokens past the reference EOS; those positions are visible
+to attention but excluded from the loss. EOS itself is supervised when masked.
+With the default global normalization, if example `i` has `K_i` blocks and
+`N_i` answer tokens, its sampled block's inverse-probability-weighted loss sum
+`S_i` contributes `K_i * S_i`; the batch loss is
+`sum(K_i * S_i) / sum(N_i)`. This corrects uniform block sampling for shorter
+final blocks. The legacy option instead averages selected-block token losses
+per example.
+Previously trained adapters do not acquire this attention pattern without
+training; compare the approaches on the same data and budget.
+`bash scripts/train_f3_clip_diffusion.sh` runs this experiment with the existing
+F3+CLIP training budget and writes to
+`runs/f3_clip_instruction_diffusion_block32_global`, leaving earlier runs untouched.
+The evaluation waiter below still defaults to the original run; pass the new
+run directory explicitly if using it. Its fixed loss cutoff is not directly
+comparable across the two training objectives.
+
+For joint training, run:
+
+```bash
+bash scripts/train_f3_clip_joint.sh
+```
+
+This trains the same F3+CLIP adapter for 20 epochs: one AR-only warmup epoch,
+then 19 epochs with `AR loss + 0.3 * diffusion loss + 0.3 * event class loss`.
+It writes to `runs/f3_clip_instruction_joint_block32_global`, refusing to overwrite an
+existing run. Both language losses share the adapter output but use separate
+Nemotron forwards, with the language model frozen. The micro-batch is 1 to reduce
+peak memory; gradient accumulation remains 32 examples globally. `--mode joint`
+defaults to block size 32, `--joint-diffusion-weight 0.3` and no AR warmup; use
+`--joint-ar-warmup-epochs` to enable it. Warmup checkpoints are saved by epoch,
+but cannot become the best checkpoint. Validation always uses the joint language
+objective, excluding class loss, and epoch metrics separately report
+`train_ar_loss`, `train_diffusion_loss`, `validation_ar_loss`, and
+`validation_diffusion_loss`. Warmup training diffusion loss is null.
+Epoch and progress diffusion metrics aggregate the numerator and answer-token
+count across examples; AR and classification terms remain example-averaged.
+Training metrics span updates made during the epoch, not a single fixed model.
+
+This is inspired by the [Nemotron training report](https://arxiv.org/html/2607.05722#S2),
+not a reproduction of its dual-stream single forward or normalization:
+we sample one block and normalize by all answer tokens. In NVIDIA's
+[model code](https://huggingface.co/nvidia/Nemotron-Labs-Diffusion-3B/blob/main/modeling_nemotron_labs_diffusion.py),
+the diffusion-only global reduction returns the masked-token count, not the
+full answer-token count; its combined block-diffusion reduction also includes
+the weighted AR sequence length.
+The diffusion coefficient may need tuning because these normalizations differ.
+Evaluate a joint checkpoint using either `--generation-mode autoregressive` or
+`--generation-mode diffusion` with `event_llm.cli evaluate`; diffusion is the
+default. The grounding validation command accepts the same option. For global
+checkpoints it reports block-corrected per-answer grounding losses, then averages
+those per-example values; this is not the global training loss.
+
+Evaluation detects the mode from the checkpoint. Legacy diffusion checkpoints
+default to 32-token blocks and autoregressive seeding. Block-trained checkpoints
+default to their training block size and fully masked blocks with no AR seed.
+Use `--diffusion-seeding ar` or `--diffusion-seeding none` to compare either
+decoding method on the same checkpoint; `auto` selects the checkpoint default.
+The default confidence threshold is 0.9. Tokens are denoised adaptively
 by committing all tokens above the threshold and at least the highest-confidence
 token per step. Causal prefix KV is cached; bidirectional denoising processes only
 the active block without modifying that cache. Completed blocks are cached
@@ -821,8 +884,8 @@ for max-plus-logsumexp. These are kernel measurements, not an end-to-end speedup
 claim; evaluating already-resolved positions in the fixed-size head can add work
 late in a block.
 
-Diffusion grounding validation uses the checkpoint's `diffusion_eps` and shares
-the same timestep and token mask across matched, swapped, zero, temporal, and
+Diffusion grounding validation uses the checkpoint's training objective and shares
+the same timestep, token mask, and selected block (if applicable) across matched, swapped, zero, temporal, and
 branch ablations for each example. It averages four independent paired draws
 by default (`--diffusion-noise-draws` in `event_llm.validate_grounding`).
 
@@ -909,6 +972,40 @@ not modify the input or overwrite previous results. If a request fails,
 partial scores remain; rerun with a different output directory to start again.
 Only transfer predictions where permitted: they contain questions, reference
 answers, and model-generated answers, and scoring sends them to Google.
+
+### Waiting to test and score diffusion checkpoints
+
+Export `GOOGLE_API_KEY` or `GEMINI_API_KEY`, then run:
+
+```bash
+bash scripts/wait_test_diffusion.sh
+```
+
+This waits until GPU 0 uses at most 512 MiB, then selects every saved diffusion
+checkpoint with validation loss **<= 1.25** under
+`runs/f3_clip_instruction_diffusion/checkpoints/`. Selection happens after the
+wait, so newly saved epochs are included. Each selected checkpoint generates
+answers for the fixed 100-example `test.jsonl` with 128 maximum new tokens,
+32-token diffusion blocks, 32 maximum denoising steps and confidence threshold
+0.9. Its predictions are then scored with `gemini-4-hydrogen` through Google's
+API (charges apply; questions, references and predictions are sent to Google).
+
+Results go to `runs/f3_clip_instruction_diffusion/test_loss_le_1.25/epoch_NNN/`,
+with scores under each epoch's `gemini_hydrogen_scores/`. The script stops on
+errors and refuses an existing output directory rather than overwriting results
+or charging again silently. Partial results remain; to rerun, provide a new
+output directory as the second argument. The first argument overrides the
+training-run directory:
+
+```bash
+GPU_ID=1 GPU_POLL_SECONDS=30 bash scripts/wait_test_diffusion.sh \
+  runs/f3_clip_instruction_diffusion runs/diffusion_test_retry
+```
+
+`GPU_FREE_THRESHOLD_MIB` overrides the memory threshold. Leave
+`CUDA_VISIBLE_DEVICES` unset or equal to `GPU_ID`. Run inside tmux to survive
+terminal disconnection. The memory check is not a GPU reservation; do not queue
+other jobs on the selected GPU while this script runs.
 
 ## Main commands
 

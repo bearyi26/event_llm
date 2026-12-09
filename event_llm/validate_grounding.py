@@ -20,8 +20,8 @@ from event_llm.data import (
     select_train_validation_examples,
 )
 from event_llm.models import (
-    FeatureCache, FeatureTensor, GroundedEventAdapter, NemotronLanguageModel, ResamplerEventAdapter,
-    move_feature_tensor,
+    FeatureCache, FeatureTensor, GroundedEventAdapter, NemotronLanguageModel,
+    ResamplerEventAdapter, move_feature_tensor, stack_feature_tensors,
 )
 
 
@@ -98,6 +98,8 @@ def _condition_losses(
     mode: str,
     eps: float,
     draws: int,
+    block_size: int | None = None,
+    global_answer_tokens: bool = False,
 ) -> dict[str, float]:
     if mode == "autoregressive":
         return {
@@ -107,10 +109,30 @@ def _condition_losses(
     losses: dict[str, list[float]] = {name: [] for name in conditions}
     for _ in range(draws):
         noise = lm.sample_diffusion_noise(answer, eps=eps)
+        block_index = None
+        if block_size is not None:
+            blocks = (noise[1].shape[1] + block_size - 1) // block_size
+            block_index = int(torch.randint(blocks, ()).item())
         for name, (features, mask) in conditions.items():
-            losses[name].append(lm.diffusion_loss(
-                adapter, features, mask, question, answer, eps=eps, noise=noise,
-            ).item())
+            if global_answer_tokens:
+                sums, counts = lm.batch_diffusion_loss_stats(
+                    adapter, stack_feature_tensors([features]), stack_feature_tensors([mask]),
+                    [question], [answer], eps=eps, noises=[noise],
+                    block_size=block_size,
+                    block_indices=[block_index] if block_index is not None else None,
+                )
+                loss = sums[0] / counts[0]
+            elif block_size is None:
+                loss = lm.diffusion_loss(
+                    adapter, features, mask, question, answer, eps=eps, noise=noise,
+                )
+            else:
+                loss = lm.batch_diffusion_losses(
+                    adapter, stack_feature_tensors([features]), stack_feature_tensors([mask]),
+                    [question], [answer], eps=eps, noises=[noise],
+                    block_size=block_size, block_indices=[block_index],
+                )[0]
+            losses[name].append(loss.item())
     return {name: statistics.mean(values) for name, values in losses.items()}
 
 
@@ -120,11 +142,17 @@ def run(args: argparse.Namespace) -> None:
     checkpoint = Path(args.checkpoint)
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
     backend = config.get("backend", "f3")
-    mode = config.get("mode", "autoregressive")
+    checkpoint_mode = config.get("mode", "autoregressive")
     if backend not in ("f3", "clip", "f3-clip", "event-clip"):
         raise ValueError("Grounding validation supports F3, CLIP, F3-CLIP, and event-CLIP checkpoints")
-    if mode not in ("autoregressive", "diffusion"):
-        raise ValueError("Grounding validation supports autoregressive and diffusion checkpoints")
+    if checkpoint_mode not in ("autoregressive", "diffusion", "joint"):
+        raise ValueError("Grounding validation supports autoregressive, diffusion, and joint checkpoints")
+    generation_mode = getattr(args, "generation_mode", None)
+    if generation_mode is not None and generation_mode not in ("autoregressive", "diffusion"):
+        raise ValueError(f"Unknown generation mode: {generation_mode!r}")
+    mode = generation_mode or (
+        "diffusion" if checkpoint_mode == "joint" else checkpoint_mode
+    )
     fused_branch = {"f3-clip": "f3", "event-clip": "event"}.get(backend)
     if hashlib.sha256(test_file.read_bytes()).hexdigest() != config["test_sha256"]:
         raise ValueError("The fixed test file differs from the training checkpoint")
@@ -147,6 +175,8 @@ def run(args: argparse.Namespace) -> None:
     if noise_draws <= 0:
         raise ValueError("diffusion-noise-draws must be positive")
     diffusion_eps = config.get("diffusion_eps", 1e-3)
+    training_block_size = config.get("diffusion_training_block_size")
+    global_answer_tokens = config.get("diffusion_loss_normalization") == "global_answer_tokens"
     validation = validation[:args.count]
     output = Path(args.output_dir)
     if output.exists():
@@ -181,7 +211,9 @@ def run(args: argparse.Namespace) -> None:
             event_rms, text_rms = lm.embedding_rms(adapter, features, mask, example.question)
             generate = lm.generate_diffusion if mode == "diffusion" else lm.generate
             prediction, _, _ = generate(
-                adapter, features, mask, example.question, max_new_tokens=args.max_new_tokens
+                adapter, features, mask, example.question, max_new_tokens=args.max_new_tokens,
+                **({"block_size": training_block_size, "ar_seed": False}
+                   if mode == "diffusion" and training_block_size is not None else {}),
             )
             conditions = {
                 "matched_loss": (features, mask),
@@ -203,7 +235,7 @@ def run(args: argparse.Namespace) -> None:
                 )
             losses = _condition_losses(
                 lm, adapter, conditions, example.question, example.answer,
-                mode, diffusion_eps, noise_draws,
+                mode, diffusion_eps, noise_draws, training_block_size, global_answer_tokens,
             )
             row = {
                 "id": example.id, "event_data": example.event_data,
@@ -233,7 +265,11 @@ def run(args: argparse.Namespace) -> None:
         "mode": mode,
         "diffusion_noise_draws": noise_draws if mode == "diffusion" else None,
         "diffusion_eps": diffusion_eps if mode == "diffusion" else None,
-        "diffusion_loss_normalization": "eligible_answer_tokens" if mode == "diffusion" else None,
+        "diffusion_loss_normalization": (
+            "per_answer_tokens_block_corrected" if mode == "diffusion" and global_answer_tokens
+            else "eligible_block_tokens" if mode == "diffusion" and training_block_size is not None
+            else "eligible_answer_tokens" if mode == "diffusion" else None
+        ),
         "validation_ids_sha256": digest,
         "matched_loss": statistics.mean(row["matched_loss"] for row in rows),
         "swapped_loss": statistics.mean(row["swapped_loss"] for row in rows),
@@ -288,6 +324,10 @@ def main() -> None:
     parser.add_argument("--test-count", type=int, default=100)
     parser.add_argument("--validation-data-root", default=None)
     parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument(
+        "--generation-mode", choices=("autoregressive", "diffusion"), default=None,
+        help="Override the checkpoint's decoding and loss mode; joint checkpoints default to diffusion",
+    )
     parser.add_argument("--diffusion-noise-draws", type=int, default=4)
     parser.add_argument("--device", default=None)
     run(parser.parse_args())

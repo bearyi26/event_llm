@@ -1,11 +1,24 @@
 import hashlib
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from event_llm import validate_grounding
+
+
+def test_grounding_cli_accepts_generation_mode(monkeypatch):
+    seen = []
+    monkeypatch.setattr(validate_grounding, "run", seen.append)
+    monkeypatch.setattr(sys, "argv", [
+        "validate_grounding", "--data-root", "data", "--annotations", "annotations",
+        "--test-jsonl", "test", "--checkpoint", "checkpoint", "--output-dir", "output",
+        "--generation-mode", "autoregressive",
+    ])
+    validate_grounding.main()
+    assert seen[0].generation_mode == "autoregressive"
 
 
 def test_diffusion_grounding_reuses_noise_for_every_condition_and_averages_draws():
@@ -42,12 +55,65 @@ def test_diffusion_grounding_reuses_noise_for_every_condition_and_averages_draws
         assert all(call is noise for call in calls[i * 6:(i + 1) * 6])
     assert losses["matched"] == pytest.approx(1.3)
     assert losses["swapped"] - losses["matched"] == pytest.approx(1)
+
+
+def test_block_diffusion_grounding_reuses_block_and_noise():
+    calls = []
+
+    class Model:
+        def sample_diffusion_noise(self, answer, eps):
+            return torch.tensor(0.5), torch.ones(1, 9, dtype=torch.bool)
+
+        def batch_diffusion_losses(self, adapter, features, masks, questions, answers, **kwargs):
+            calls.append(kwargs)
+            return features.flatten()[:1]
+
+    conditions = {
+        "matched": (torch.tensor([1.0]), torch.tensor([True])),
+        "swapped": (torch.tensor([2.0]), torch.tensor([True])),
+    }
+    validate_grounding._condition_losses(
+        Model(), None, conditions, "q", "a", "diffusion", 0.01, 3, 4,
+    )
+    for i in range(0, len(calls), 2):
+        assert calls[i]["noises"][0] is calls[i + 1]["noises"][0]
+        assert calls[i]["block_indices"] == calls[i + 1]["block_indices"]
+        assert calls[i]["block_size"] == 4
+
+
+def test_global_diffusion_grounding_uses_block_corrected_per_answer_loss():
+    class Model:
+        def sample_diffusion_noise(self, answer, eps):
+            return torch.tensor(0.5), torch.ones(1, 36, dtype=torch.bool)
+
+        def batch_diffusion_loss_stats(self, adapter, features, masks, questions, answers, **kwargs):
+            assert kwargs["block_indices"] is not None
+            return features.flatten()[:1] * 64, torch.tensor([36])
+
+    mask = torch.tensor([True])
+    losses = validate_grounding._condition_losses(
+        Model(), None, {"matched": (torch.tensor([1.0]), mask)}, "q", "a",
+        "diffusion", 0.01, 1, 32, True,
+    )
+    assert losses["matched"] == pytest.approx(64 / 36)
 from event_llm.data import Example
 from event_llm.models import GroundedEventAdapter, ResamplerEventAdapter
 
 
-@pytest.mark.parametrize("mode", ["autoregressive", "diffusion"])
-def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize(
+    "checkpoint_mode,generation_mode,expected_mode",
+    [
+        ("autoregressive", None, "autoregressive"),
+        ("diffusion", None, "diffusion"),
+        ("joint", None, "diffusion"),
+        ("joint", "autoregressive", "autoregressive"),
+        ("autoregressive", "diffusion", "diffusion"),
+        ("diffusion", "autoregressive", "autoregressive"),
+    ],
+)
+def test_grounding_validation_uses_disjoint_events_and_preserves_output(
+    tmp_path, monkeypatch, checkpoint_mode, generation_mode, expected_mode,
+):
     examples = [
         Example("0", "a.npy", "question", "answer"),
         Example("1", "event_npy/a.npy", "question", "answer"),
@@ -59,13 +125,15 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     config = {
-        "backend": "f3", "mode": mode, "lm_model": "model",
+        "backend": "f3", "mode": checkpoint_mode, "lm_model": "model",
         "test_sha256": hashlib.sha256(test_file.read_bytes()).hexdigest(),
         "validation_ids_sha256": digest, "train_limit": 3, "validation_limit": 3,
         "validation_fraction": 0.05, "seed": 42,
     }
     (checkpoint / "config.json").write_text(json.dumps(config))
     torch.save(torch.nn.Linear(1, 1).state_dict(), checkpoint / "adapter.pt")
+    generation_modes = []
+    objective_modes = []
 
     class Cache:
         def __init__(self, *args, **kwargs):
@@ -81,18 +149,22 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
             pass
 
         def generate(self, adapter, features, mask, question, max_new_tokens):
+            generation_modes.append("autoregressive")
             return ("answer" if features.item() == 1 else "other"), 1, 1
 
         def generate_diffusion(self, adapter, features, mask, question, max_new_tokens):
+            generation_modes.append("diffusion")
             return ("answer" if features.item() == 1 else "other"), 1, 1
 
         def loss(self, adapter, features, mask, question, answer):
+            objective_modes.append("autoregressive")
             return features[0]
 
         def sample_diffusion_noise(self, answer, eps):
             return torch.tensor(eps), torch.tensor([[True]])
 
         def diffusion_loss(self, adapter, features, mask, question, answer, eps, noise):
+            objective_modes.append("diffusion")
             return features[0]
 
         def embedding_rms(self, adapter, features, mask, question):
@@ -112,21 +184,24 @@ def test_grounding_validation_uses_disjoint_events_and_preserves_output(tmp_path
         data_root=tmp_path, annotations=tmp_path / "annotations.json", test_jsonl=test_file,
         checkpoint=checkpoint, output_dir=output, cache_dir=tmp_path / "cache",
         count=3, test_count=100, max_new_tokens=4, device="cpu",
-        validation_data_root=None,
+        validation_data_root=None, generation_mode=generation_mode,
     )
     validate_grounding.run(args)
     rows = [json.loads(line) for line in (output / "predictions.jsonl").read_text().splitlines()]
     assert [row["swapped_event_data"] for row in rows] == ["b.npy", "b.npy", "a.npy"]
     assert [row["zero_loss"] for row in rows] == [0, 0, 0]
+    assert generation_modes == [expected_mode] * 3
+    assert set(objective_modes) == {expected_mode}
     from event_llm.score_predictions import load_predictions
     assert len(load_predictions(output / "predictions.jsonl")) == 3
     metrics = json.loads((output / "metrics.json").read_text())
+    assert metrics["mode"] == expected_mode
     assert metrics["matched_better_fraction"] == pytest.approx(2 / 3)
     assert metrics["token_f1"] == pytest.approx(2 / 3)
     assert metrics["mean_event_to_text_rms_ratio"] == pytest.approx(0.5)
     assert metrics["temporal_shuffled_examples"] == 0
     assert metrics["temporal_shuffled_loss"] is None
-    if mode == "diffusion":
+    if expected_mode == "diffusion":
         assert metrics["diffusion_noise_draws"] == 4
         assert metrics["diffusion_loss_normalization"] == "eligible_answer_tokens"
     with pytest.raises(FileExistsError):
