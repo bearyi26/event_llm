@@ -7,7 +7,7 @@ __pycache__/
 datasets/
 checkpoints/
 cache/
-runs/*
+runs/
 outputs/
 *.safetensors
 *.pth
