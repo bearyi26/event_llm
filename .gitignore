@@ -8,12 +8,6 @@ datasets/
 checkpoints/
 cache/
 runs/*
-!runs/f3_clip_instruction_cls03_cosine
-!runs/f3_clip_instruction_cls03_cosine/checkpoints/epoch_006
-!runs/clip_instruction_cls03_cosine
-!runs/clip_instruction_cls03_cosine/checkpoints/epoch_006
-!runs/event_clip_t20_instruction_cls03_cosine
-!runs/event_clip_t20_instruction_cls03_cosine/checkpoints/epoch_006
 outputs/
 *.safetensors
 *.pth
